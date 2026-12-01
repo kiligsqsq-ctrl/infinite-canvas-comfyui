@@ -6,7 +6,7 @@ import { runComfyWorkflow } from "./comfy-workflow";
 import { nanoid } from "nanoid";
 import { dataUrlToFile } from "@/lib/image-utils";
 import { buildImageReferencePromptText } from "@/lib/image-reference-prompt";
-import { imageToDataUrl } from "@/services/image-storage";
+import { getImageBlob, imageToDataUrl } from "@/services/image-storage";
 import type { ReferenceImage } from "@/types/image";
 import { bearerAuthHeaders } from "./auth-headers";
 
@@ -782,7 +782,17 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
         const quality = normalizeQuality(config.quality);
         const requestSize = resolveRequestSize(quality, config.size);
         const background = normalizeBackground(config.background);
-        const refs = await Promise.all(references.map((image) => imageToDataUrl(image)));
+        const refs = await Promise.all(
+            references.map(async (image) => {
+                // Upload the stored original image as a Blob; large data: URLs break fetch in the desktop runtime.
+                if (image.storageKey) {
+                    const stored = await getImageBlob(image.storageKey);
+                    if (stored) return stored;
+                }
+                const url = image.dataUrl || image.url || (await imageToDataUrl(image));
+                return (await fetch(url)).blob();
+            }),
+        );
         try {
             const result = await runComfyWorkflow({
                 capability: "image",

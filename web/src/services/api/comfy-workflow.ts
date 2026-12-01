@@ -23,7 +23,7 @@ type RunComfyWorkflowArgs = {
     capability: Exclude<ModelCapability, "text">;
     config: AiConfig;
     prompt: string;
-    images?: string[];
+    images?: Array<Blob | string>;
     videos?: ComfyMediaReference[];
     audios?: ComfyMediaReference[];
     params?: Record<string, unknown>;
@@ -217,7 +217,7 @@ function setRatioBinding(workflow: ComfyWorkflow, binding: ComfyInputBinding | u
 async function applySlots(
     workflow: ComfyWorkflow,
     bindings: ComfyInputBinding[],
-    values: Array<string | ComfyMediaReference>,
+    values: Array<Blob | string | ComfyMediaReference>,
     kind: "image" | "video" | "audio",
     comfyUrl: string,
     headers: Record<string, string>,
@@ -228,8 +228,10 @@ async function applySlots(
     bindings.forEach((binding, index) => (paths[index] ? setBinding(workflow, binding, paths[index]) : removeNodeAndReferences(workflow, binding.nodeId)));
 }
 
-async function uploadInput(value: string | ComfyMediaReference, kind: "image" | "video" | "audio", index: number, comfyUrl: string, headers: Record<string, string>, signal?: AbortSignal) {
-    const media = typeof value === "string" ? { url: value, name: `reference_${index + 1}` } : value;
+async function uploadInput(value: Blob | string | ComfyMediaReference, kind: "image" | "video" | "audio", index: number, comfyUrl: string, headers: Record<string, string>, signal?: AbortSignal) {
+    // Pass image blobs directly: converting large images to data: URLs exceeds the browser data-URL limit and
+    // makes fetch fail with a misleading network error.
+    const media = value instanceof Blob ? { url: "", blob: value, name: `reference_${index + 1}` } : typeof value === "string" ? { url: value, name: `reference_${index + 1}` } : value;
     const blob = await mediaBlob(media, `第 ${index + 1} 个${kindLabel(kind)}`, signal);
     const suffix = extensionFor(media.name, blob.type, kind === "image" ? ".png" : kind === "video" ? ".mp4" : ".wav");
     const form = new FormData();

@@ -4,7 +4,7 @@ import { nanoid } from "nanoid";
 import i18n from "@/i18n";
 import { dataUrlToFile } from "@/lib/image-utils";
 import { getMediaBlob, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
-import { imageToDataUrl } from "@/services/image-storage";
+import { getImageBlob, imageToDataUrl } from "@/services/image-storage";
 import { boolConfig, buildSeedancePromptText, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedanceVideoReferenceError, SEEDANCE_REFERENCE_LIMITS } from "@/lib/seedance-video";
 import { buildApiUrl, channelRequiresApiKey, modelOptionName, resolveModelRequestConfig, resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
 import { runComfyWorkflow, type ComfyMediaReference } from "./comfy-workflow";
@@ -101,7 +101,17 @@ async function createComfyVideoTask(config: AiConfig, model: string, workflowId:
     if (!config.baseUrl.trim()) throw new Error(apiText("baseUrlRequired"));
     if (!config.apiKey.trim() && channelRequiresApiKey(config)) throw new Error(apiText("apiKeyRequired"));
     const [refs, videos, audios] = await Promise.all([
-        Promise.all(references.map((image) => imageToDataUrl(image))),
+        Promise.all(
+            references.map(async (image) => {
+                // Upload the stored original image as a Blob; large data: URLs break fetch in the desktop runtime.
+                if (image.storageKey) {
+                    const stored = await getImageBlob(image.storageKey);
+                    if (stored) return stored;
+                }
+                const url = image.dataUrl || image.url || (await imageToDataUrl(image));
+                return (await fetch(url)).blob();
+            }),
+        ),
         Promise.all(videoReferences.map(toComfyMediaReference)),
         Promise.all(audioReferences.map(toComfyMediaReference)),
     ]);
