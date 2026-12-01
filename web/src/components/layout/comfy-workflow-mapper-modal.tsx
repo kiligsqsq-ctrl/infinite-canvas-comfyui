@@ -440,12 +440,19 @@ function guessMapping(workflow: ComfyWorkflow, capability: WorkflowCapability): 
     const h3VideoSlots = h3Slots(/^ref_videos\.ref_video_(\d+)$/, "video");
     const h3AudioSlots = h3Slots(/^ref_audios\.ref_audio_(\d+)$/, "audio");
     const ratioBinding = clean(find(/aspect[_\s-]*ratio|(^|[_\s])ratio($|[_\s])/i));
-    // Resolution must match the input name only: ResolutionSelector's class_type contains "Resolution",
-    // which previously made ratio and resolution point at the same aspect_ratio input.
-    const findInput = (pattern: RegExp) => bindings.find((item) => pattern.test(item.inputName));
-    let resolutionBinding = clean(findInput(/megapixels?|(^|[_\s])resolution($|[_\s])|(^|[_\s])pixels?($|[_\s])/i));
+    // Resolution must match a real resolution selector input, never an upscale/resize node's target.
+    // (H3 two-pass workflows contain a latent upscale node with a `target_megapixels` input that used to win.)
+    const isUpscaleNode = (node: ComfyWorkflow[string]) => /upscale|resize|latent|enlarge|super[\s-]*resolution/i.test(`${node.class_type || ""} ${node._meta?.title || ""}`);
+    const findResolutionInput = () => {
+        const exact = bindings.find((item) => /^megapixels?$/i.test(item.inputName) && !isUpscaleNode(item.node));
+        if (exact) return exact;
+        const named = bindings.find((item) => /(^|[_\\s])resolution($|[_\\s])/i.test(item.inputName) && !/aspect[_\s-]*ratio/i.test(item.inputName) && !isUpscaleNode(item.node));
+        if (named) return named;
+        return bindings.find((item) => /megapixels?/i.test(item.inputName) && !isUpscaleNode(item.node));
+    };
+    let resolutionBinding = clean(findResolutionInput());
     if (resolutionBinding && ratioBinding && resolutionBinding.nodeId === ratioBinding.nodeId && resolutionBinding.inputName === ratioBinding.inputName) {
-        resolutionBinding = clean(findInput(/megapixels?/i));
+        resolutionBinding = clean(findResolutionInput());
     }
     return {
         prompt: h3Prompt || clean(find(/(^|[_\s])(prompt|text|positive)($|[_\s])/i)),

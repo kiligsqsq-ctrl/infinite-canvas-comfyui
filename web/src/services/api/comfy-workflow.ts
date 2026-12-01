@@ -39,8 +39,27 @@ type ComfyOutputFile = {
 
 export async function checkComfyWorkflowCompatibility(baseUrl: string, apiKey: string | undefined, workflow: ComfyWorkflow): Promise<ComfyWorkflowCompatibility> {
     const comfyUrl = normalizeComfyUrl(baseUrl);
-    const response = await axios.get<Record<string, unknown>>(`${comfyUrl}/object_info`, { headers: bearerAuthHeaders(apiKey), timeout: 8000 });
-    const installedNodeTypes = new Set(Object.keys(response.data || {}));
+    const headers = bearerAuthHeaders(apiKey);
+    let installedNodeTypesData: Record<string, unknown> | null = null;
+    let lastError: unknown = null;
+    // /object_info is the standard endpoint; some proxies only expose /api/object_info.
+    for (const path of ["/object_info", "/api/object_info"]) {
+        try {
+            const response = await axios.get<Record<string, unknown>>(`${comfyUrl}${path}`, { headers, timeout: 8000 });
+            installedNodeTypesData = response.data || {};
+            break;
+        } catch (error) {
+            lastError = error;
+        }
+    }
+    if (!installedNodeTypesData) {
+        const status = (lastError as { response?: { status?: number } })?.response?.status;
+        if (status === 502 || status === 503) {
+            throw new Error(`检查失败（HTTP ${status}）：ComfyUI 或网关暂时不可用。此检查只是提示，不影响生成，可以直接保存。`);
+        }
+        throw new Error(errorDetail(lastError));
+    }
+    const installedNodeTypes = new Set(Object.keys(installedNodeTypesData));
     const requiredNodeTypes = Array.from(new Set(Object.values(workflow).map((node) => node.class_type?.trim()).filter((value): value is string => Boolean(value)))).sort();
     return { requiredNodeTypes, missingNodeTypes: requiredNodeTypes.filter((nodeType) => !installedNodeTypes.has(nodeType)) };
 }

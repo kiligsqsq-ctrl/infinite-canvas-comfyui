@@ -2,6 +2,9 @@
 
 ## Unreleased
 
++ [修复] ComfyUI 工作流映射把「分辨率」错误指向潜在放大节点的 target_megapixels（H3 双采工作流里的 13 号 upscale 节点），导致改分辨率不生效；现在只选真正的 ResolutionSelector.megapixels。
++ [修复] 「检查当前 ComfyUI」在网关返回 502 时提示不清；现在兼容 /object_info 与 /api/object_info，并说明检查失败不影响生成。
+
 + [新增] 长按画布空白弹出径向快捷菜单（图片/文本/视频/音频/生成配置/分组，参考 T8 radialMenu）。
 + [新增] 画布片段导出/导入：顶栏菜单可把选中节点及连线导出为 JSON，也可导入片段（参考 T8 workflowResource）。
 + [新增] 图片对比：选中两张图片节点右键「对比选中图片」，支持滑块对比与并排对比（参考 T8 ImageCompareNode）。
