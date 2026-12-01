@@ -98,20 +98,34 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
     await applySlots(workflow, mapping.videoSlots || [], videos, "video", comfyUrl, headers, signal);
     await applySlots(workflow, mapping.audioSlots || [], audios, "audio", comfyUrl, headers, signal);
 
-    let queued: { prompt_id?: string };
-    try {
-        queued = (
-            await axios.post<{ prompt_id?: string }>(
+    // Submit with one automatic prune: broken output branches in the user's workflow (disconnected save nodes etc.)
+    // make ComfyUI ignore the whole prompt, so drop those branch outputs and retry once.
+    const outputNodeId = String(mapping.outputNodeId || "");
+    const submitOnce = async (candidate: ComfyWorkflow, allowPrune: boolean): Promise<string> => {
+        try {
+            const response = await axios.post<{ prompt_id?: string }>(
                 `${comfyUrl}/prompt`,
-                { prompt: workflow, client_id: createUniqueId("canvas") },
+                { prompt: candidate, client_id: createUniqueId("canvas") },
                 { headers: { ...headers, "Content-Type": "application/json" }, signal },
-            )
-        ).data;
-    } catch (error) {
-        throw new Error(`ComfyUI 拒绝了工作流：${errorDetail(error)}`);
-    }
-    if (!queued.prompt_id) throw new Error("ComfyUI 没有返回任务 ID");
-    const promptId = queued.prompt_id;
+            );
+            if (!response.data?.prompt_id) throw new Error("ComfyUI 没有返回任务 ID");
+            return response.data.prompt_id;
+        } catch (error) {
+            const nodeErrors = extractNodeErrors(error);
+            if (nodeErrors) {
+                const hasOutputNodeError = nodeErrors.has(outputNodeId);
+                const prunable = [...nodeErrors.entries()].filter(([nodeId]) => nodeId !== outputNodeId);
+                if (allowPrune && prunable.length && !hasOutputNodeError) {
+                    for (const [nodeId] of prunable) delete candidate[nodeId];
+                    return submitOnce(candidate, false);
+                }
+                const summary = [...nodeErrors.entries()].map(([nodeId, info]) => `${nodeId}（${info.class_type || "节点"}）：${info.errors.map((item) => item.message || item.type).join("；")}`).join(" | ");
+                throw new Error(`ComfyUI 校验工作流失败：${summary}。${hasOutputNodeError ? "你的保存节点依赖不完整（常见原因：模型/LoRA 文件名与实际文件不一致、节点输入未连接），请到 ComfyUI 里修正后重新导入工作流。" : ""}`);
+            }
+            throw new Error(`ComfyUI 拒绝了工作流：${errorDetail(error)}`);
+        }
+    };
+    const promptId = await submitOnce(workflow, true);
     const cancelListener = () => void cancelComfyPrompt(comfyUrl, headers, promptId);
     if (signal?.aborted) cancelListener();
     else signal?.addEventListener("abort", cancelListener, { once: true });
@@ -214,6 +228,25 @@ function setRatioBinding(workflow: ComfyWorkflow, binding: ComfyInputBinding | u
     setBinding(workflow, binding, mapped && (/resolutionselector/i.test(node?.class_type || "") || /^\d+:\d+\s*\(/.test(String(current || ""))) ? mapped : value);
 }
 
+type ComfyNodeErrors = Map<string, { class_type?: string; errors: Array<{ message?: string; type?: string }> }>;
+
+function extractNodeErrors(error: unknown): ComfyNodeErrors | null {
+    const data = (error as { response?: { data?: unknown } })?.response?.data;
+    if (!data || typeof data !== "object") return null;
+    const nodeErrors = (data as { node_errors?: unknown }).node_errors;
+    if (!nodeErrors || typeof nodeErrors !== "object") return null;
+    const map: ComfyNodeErrors = new Map();
+    for (const [nodeId, value] of Object.entries(nodeErrors as Record<string, unknown>)) {
+        if (!value || typeof value !== "object") continue;
+        const record = value as { class_type?: unknown; errors?: unknown };
+        const errors = Array.isArray(record.errors)
+            ? record.errors.filter((item): item is { message?: string; type?: string } => Boolean(item && typeof item === "object"))
+            : [];
+        map.set(nodeId, { class_type: typeof record.class_type === "string" ? record.class_type : undefined, errors });
+    }
+    return map.size ? map : null;
+}
+
 async function applySlots(
     workflow: ComfyWorkflow,
     bindings: ComfyInputBinding[],
@@ -225,7 +258,32 @@ async function applySlots(
 ) {
     if (values.length > bindings.length) throw new Error(`当前工作流最多支持 ${bindings.length} 个${kindLabel(kind)}参考，实际收到 ${values.length} 个`);
     const paths = await Promise.all(values.map((value, index) => uploadInput(value, kind, index, comfyUrl, headers, signal)));
-    bindings.forEach((binding, index) => (paths[index] ? setBinding(workflow, binding, paths[index]) : removeNodeAndReferences(workflow, binding.nodeId)));
+    bindings.forEach((binding, index) => {
+        if (paths[index]) setBinding(workflow, binding, paths[index]);
+    });
+    // Remove unused slot loaders together with nodes that only live off them (e.g. the resize chain in front of
+    // each reference input); removing loaders alone leaves dangling resizers that fail ComfyUI validation.
+    const unusedNodeIds = new Set(bindings.filter((_, index) => !paths[index]).map((binding) => String(binding.nodeId)));
+    if (unusedNodeIds.size) removeSlotNodesWithDependents(workflow, unusedNodeIds);
+}
+
+function removeSlotNodesWithDependents(workflow: ComfyWorkflow, loaderIds: Set<string>) {
+    const toRemove = new Set(loaderIds);
+    let changed = true;
+    while (changed) {
+        changed = false;
+        for (const [nodeId, node] of Object.entries(workflow)) {
+            if (toRemove.has(nodeId)) continue;
+            const linkInputs = Object.values(node.inputs || {}).filter((input): input is unknown[] => Array.isArray(input) && input.length === 2 && typeof input[1] === "number");
+            if (!linkInputs.length) continue;
+            const onlyFromRemoving = linkInputs.every((input) => toRemove.has(String(input[0])));
+            if (onlyFromRemoving) {
+                toRemove.add(nodeId);
+                changed = true;
+            }
+        }
+    }
+    for (const nodeId of toRemove) removeNodeAndReferences(workflow, nodeId);
 }
 
 async function uploadInput(value: Blob | string | ComfyMediaReference, kind: "image" | "video" | "audio", index: number, comfyUrl: string, headers: Record<string, string>, signal?: AbortSignal) {
