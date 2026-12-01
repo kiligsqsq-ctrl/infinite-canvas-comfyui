@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
@@ -12,6 +13,7 @@ export function ConnectionPath({
     label,
     onSelect,
     onContextMenu,
+    onDelete,
 }: {
     connection: CanvasConnection;
     from: CanvasNodeData;
@@ -20,8 +22,10 @@ export function ConnectionPath({
     label?: string;
     onSelect: () => void;
     onContextMenu?: (event: ReactMouseEvent<SVGPathElement>) => void;
+    onDelete?: (connectionId: string) => void;
 }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
+    const [hovered, setHovered] = useState(false);
     const startX = from.position.x + from.width;
     const startY = from.position.y + from.height / 2;
     const endX = to.position.x;
@@ -30,6 +34,8 @@ export function ConnectionPath({
     const curvature = Math.max(dx * 0.5, 50);
     const pathD = `M ${startX} ${startY} C ${startX + curvature} ${startY}, ${endX - curvature} ${endY}, ${endX} ${endY}`;
     const labelX = startX + (endX >= startX ? 26 : -26);
+    const scissorX = (startX + endX) / 2;
+    const scissorY = (startY + endY) / 2;
 
     return (
         <g>
@@ -40,6 +46,8 @@ export function ConnectionPath({
                 strokeWidth="16"
                 fill="none"
                 style={{ cursor: "pointer", pointerEvents: "stroke" }}
+                onPointerEnter={() => setHovered(true)}
+                onPointerLeave={() => setHovered(false)}
                 onClick={(event) => {
                     event.stopPropagation();
                     onSelect();
@@ -52,9 +60,9 @@ export function ConnectionPath({
             />
             <path
                 d={pathD}
-                stroke={active ? theme.node.activeStroke : theme.node.muted}
-                strokeWidth={active ? 3 : 2}
-                strokeOpacity={active ? 1 : 0.82}
+                stroke={active || hovered ? theme.node.activeStroke : theme.node.muted}
+                strokeWidth={active ? 3 : hovered ? 2.5 : 2}
+                strokeOpacity={active || hovered ? 1 : 0.82}
                 fill="none"
                 style={{ filter: active ? `drop-shadow(0 0 8px ${theme.node.activeStroke}66)` : undefined, pointerEvents: "none" }}
             />
@@ -62,6 +70,22 @@ export function ConnectionPath({
                 <g transform={`translate(${labelX} ${startY})`} style={{ pointerEvents: "none" }}>
                     <rect x={-(Math.max(34, label.length * 7 + 16) / 2)} y="-10" width={Math.max(34, label.length * 7 + 16)} height="20" rx="10" fill={theme.toolbar.panel} stroke={theme.toolbar.border} />
                     <text x="0" y="0" dy="0.35em" textAnchor="middle" fontSize="10" fontWeight="600" fill={theme.node.text}>{label}</text>
+                </g>
+            ) : null}
+            {hovered && onDelete ? (
+                <g
+                    transform={`translate(${scissorX} ${scissorY})`}
+                    style={{ cursor: "pointer" }}
+                    onPointerEnter={() => setHovered(true)}
+                    onPointerLeave={() => setHovered(false)}
+                    onClick={(event) => {
+                        event.stopPropagation();
+                        onDelete(connection.id);
+                    }}
+                    onPointerDown={(event) => event.stopPropagation()}
+                >
+                    <circle r="12" fill={theme.toolbar.panel} stroke={theme.node.activeStroke} strokeWidth="1.5" />
+                    <text x="0" y="0" dy="0.35em" textAnchor="middle" fontSize="12" fill={theme.node.text}>✂</text>
                 </g>
             ) : null}
         </g>

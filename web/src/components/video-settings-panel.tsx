@@ -4,9 +4,11 @@ import { useTranslation } from "react-i18next";
 
 import { ImageSettingsTheme } from "@/components/image-settings-panel";
 import i18n from "@/i18n";
+import { analyzeWorkflowUpscale, type WorkflowUpscale } from "@/lib/canvas/comfy-workflow-upscale";
 import { type CanvasTheme } from "@/lib/canvas-theme";
 import { boolConfig, isSeedanceVideoConfig } from "@/lib/seedance-video";
-import { modelOptionName, type AiConfig } from "@/stores/use-config-store";
+import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
+import { modelOptionName, resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
 
 const miniMaxResolutionOptions = ["0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.98", "1.0", "1.2", "1.5", "1.8", "2.0"] as const;
 const megapixelPresets: readonly string[] = miniMaxResolutionOptions;
@@ -56,6 +58,30 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
     const previewMegapixels = !miniMaxH3 ? 0.9 : customResolution ? Math.max(0.05, customMegapixels) : Number(megapixels);
     // A selected megapixel preset always shows its own dimensions, even if the node still holds an old custom size.
     const dimensions = presetResolution ? dimensionsForMegapixels(size, Number(megapixels), previewMegapixels) : readSizeDimensions(size, previewMegapixels);
+    // Second-pass upscale: read the current ComfyUI workflow and preview the final output resolution.
+    const [upscale, setUpscale] = useState<WorkflowUpscale | null>(null);
+    const activeModel = config.model || config.videoModel || "";
+    useEffect(() => {
+        const workflowId = resolveModelWorkflowId(config, activeModel);
+        if (!workflowId) {
+            setUpscale(null);
+            return;
+        }
+        let active = true;
+        void getComfyWorkflowPreset(workflowId).then((preset) => {
+            if (active) setUpscale(preset ? analyzeWorkflowUpscale(preset.workflow) : null);
+        });
+        return () => {
+            active = false;
+        };
+    }, [config, activeModel]);
+    const upscaledDimensions = upscale?.scaleBy
+        ? { width: Math.max(16, Math.round((dimensions.width * upscale.scaleBy) / 16) * 16), height: Math.max(16, Math.round((dimensions.height * upscale.scaleBy) / 16) * 16) }
+        : upscale?.targetMegapixels
+          ? dimensionsForRatio(ratioValue(size), upscale.targetMegapixels)
+          : upscale?.targetWidth && upscale.targetHeight
+            ? { width: upscale.targetWidth, height: upscale.targetHeight }
+            : null;
     const generateAudio = boolConfig(config.videoGenerateAudio, true);
     const watermark = boolConfig(config.videoWatermark, false);
     // Keep the stored ratio in sync: a megapixel preset cannot keep a free "WxH" size.
@@ -119,6 +145,12 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
                                 onMouseDown={(event) => event.stopPropagation()}
                             />
                         </div>
+                        {upscaledDimensions ? (
+                            <div className="mt-1 text-xs leading-5" style={{ color: theme.node.muted }}>
+                                {t("settingsPanels.video.secondPassResolution", { width: upscaledDimensions.width, height: upscaledDimensions.height })}
+                                {upscale?.scaleBy ? ` · ${t("settingsPanels.video.upscaleFactor", { factor: upscale.scaleBy })}` : ""}
+                            </div>
+                        ) : null}
                     </SettingGroup>
                 ) : null}
 
