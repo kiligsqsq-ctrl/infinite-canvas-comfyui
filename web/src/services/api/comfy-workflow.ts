@@ -260,7 +260,7 @@ async function mediaBlob(media: { url: string; blob?: Blob }, label: string, sig
         response = await fetch(media.url, { signal });
     } catch (error) {
         if (signal?.aborted) throw error;
-        throw new Error(`读取${label}失败：${describeNetworkError(error instanceof Error ? error.message : String(error))}`);
+        throw new Error(`读取${label}失败：${describeNetworkError(error instanceof Error ? error.message : String(error))}。如果素材来自旧画布，可能是文件引用已失效，请重新导入或重新生成该素材。`);
     }
     if (!response.ok) throw new Error(`读取${label}失败（HTTP ${response.status}）`);
     return response.blob();

@@ -56,6 +56,12 @@ export async function setImageBlob(storageKey: string, blob: Blob) {
 }
 
 export async function imageToDataUrl(image: { url?: string; dataUrl?: string; storageKey?: string }) {
+    // Prefer the durable IndexedDB copy: canvas metadata stores a blob: URL that expires after the app restarts,
+    // which used to make video/image generation fail with "读取第 N 个图片失败：网络请求失败".
+    if (image.storageKey) {
+        const stored = await getImageBlob(image.storageKey);
+        if (stored) return blobToDataUrl(stored);
+    }
     const url = image.dataUrl || (await resolveImageUrl(image.storageKey, image.url || ""));
     if (!url || url.startsWith("data:")) return url;
     return blobToDataUrl(await (await fetch(url)).blob());
