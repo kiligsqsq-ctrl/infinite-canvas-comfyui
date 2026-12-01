@@ -103,6 +103,27 @@ export function ComfyWorkflowMapperModal({
           ]
         : [];
 
+    // Extra analysis (negative prompt / sampler / model loaders) shown for reference only, not part of the mapping.
+    const extraAnalysis = workflow
+        ? Object.entries(workflow).flatMap(([nodeId, node]) => {
+              const classType = node.class_type || "";
+              const title = node._meta?.title || "";
+              const inputs = node.inputs || {};
+              const rows: Array<{ label: string; value: string }> = [];
+              if (/cliptextencode/i.test(classType) && typeof inputs.text === "string") {
+                  const isNegative = /negative|负面/.test(title.toLowerCase()) || /negative|bad|low quality|blurry/i.test(String(inputs.text).slice(0, 80));
+                  rows.push({ label: `${isNegative ? "负面提示词" : "提示词"} · ${nodeId}`, value: String(inputs.text).slice(0, 80) });
+              } else if (/ksampler|sampler/i.test(classType)) {
+                  const parts = (["steps", "cfg", "sampler_name", "scheduler", "denoise"] as const).filter((key) => inputs[key] !== undefined).map((key) => `${key}=${inputs[key]}`);
+                  if (parts.length) rows.push({ label: `采样参数 · ${nodeId}`, value: parts.join(", ") });
+              } else if (/(checkpointloader|unetloader|loraloader|vaeloader)/i.test(classType)) {
+                  const modelKey = Object.keys(inputs).find((key) => /(ckpt_name|unet_name|lora_name|vae_name)/.test(key));
+                  if (modelKey) rows.push({ label: `模型 · ${nodeId}`, value: `${modelKey}=${inputs[modelKey]}` });
+              }
+              return rows;
+          })
+        : [];
+
     const importWorkflow = async (file: File) => {
         try {
             const parsed = parseComfyWorkflow(JSON.parse(await file.text()));
@@ -279,6 +300,15 @@ export function ComfyWorkflowMapperModal({
                                             </div>
                                         ))}
                                     </div>
+                                    {extraAnalysis.length ? (
+                                        <div className="space-y-0.5 pt-1 text-xs" style={{ opacity: 0.8 }}>
+                                            {extraAnalysis.slice(0, 8).map((row) => (
+                                                <div key={row.label} className="truncate">
+                                                    <span className="font-medium">{row.label}</span>：{row.value}
+                                                </div>
+                                            ))}
+                                        </div>
+                                    ) : null}
                                     {missingFields.length ? <div>{t("config.workflowMapper.missingSummary", { fields: missingFields.join(t("config.workflowMapper.separator")) })}</div> : null}
                                 </div>
                             }
@@ -337,6 +367,14 @@ export function ComfyWorkflowMapperModal({
                                                     <span className="mb-1 block text-sm font-medium">{t("config.workflowMapper.outputNode")} *</span>
                                                     <Select className="w-full" showSearch optionFilterProp="label" value={mapping.outputNodeId || undefined} options={nodeOptions} placeholder={t("config.workflowMapper.selectNode")} onChange={(outputNodeId) => setMapping((current) => ({ ...current, outputNodeId }))} />
                                                 </label>
+                                                <div className="flex flex-wrap gap-2">
+                                                    <Button size="small" onClick={() => { if (workflow) setMapping(guessMapping(workflow, capability)); }}>
+                                                        重置为自动映射
+                                                    </Button>
+                                                    <Button size="small" onClick={() => setMapping((current) => ({ ...current, imageSlots: [], videoSlots: [], audioSlots: [] }))}>
+                                                        清除参考槽位
+                                                    </Button>
+                                                </div>
                                             </div>
                                         ),
                                     },

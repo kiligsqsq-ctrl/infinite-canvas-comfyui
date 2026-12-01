@@ -12,6 +12,7 @@ export type CanvasProject = {
     title: string;
     createdAt: string;
     updatedAt: string;
+    pinned?: boolean;
     nodes: CanvasNodeData[];
     connections: CanvasConnection[];
     chatSessions: CanvasAssistantSession[];
@@ -28,6 +29,7 @@ type CanvasStore = {
     importProject: (project: Partial<CanvasProject>) => string;
     openProject: (id: string) => CanvasProject | null;
     renameProject: (id: string, title: string) => void;
+    togglePinned: (id: string) => void;
     deleteProjects: (ids: string[]) => void;
     replaceProjects: (projects: CanvasProject[]) => void;
     updateProject: (id: string, patch: Partial<Pick<CanvasProject, "nodes" | "connections" | "chatSessions" | "activeChatId" | "backgroundMode" | "showImageInfo" | "viewport">>) => void;
@@ -108,6 +110,10 @@ export const useCanvasStore = create<CanvasStore>()(
             renameProject: (id, title) =>
                 set((state) => ({
                     projects: state.projects.map((project) => (project.id === id ? { ...project, title: title.trim() || project.title, updatedAt: new Date().toISOString() } : project)),
+                })),
+            togglePinned: (id) =>
+                set((state) => ({
+                    projects: state.projects.map((project) => (project.id === id ? { ...project, pinned: !project.pinned } : project)),
                 })),
             deleteProjects: (ids) =>
                 set((state) => {

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ImageIcon, List, Music2, Settings2, Video, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
@@ -84,6 +84,7 @@ export function NodeCreateMenu({ position, scale = 1, onCreate, onUpload, onClos
     const { t } = useTranslation();
     useNodeRegistryVersion();
     const menuRef = useRef<HTMLDivElement>(null);
+    const [activeIndex, setActiveIndex] = useState(0);
     const definitions = listNodeDefinitions().filter((def) => def.showInCreateMenu !== false);
     // Close automatically when clicking outside the menu.
     useEffect(() => {
@@ -93,10 +94,45 @@ export function NodeCreateMenu({ position, scale = 1, onCreate, onUpload, onClos
         document.addEventListener("pointerdown", handlePointerDown, true);
         return () => document.removeEventListener("pointerdown", handlePointerDown, true);
     }, [onClose]);
+    // Keyboard navigation: ↑/↓ move, Enter selects, Esc closes (adapted from T8 quick-add menu).
+    useEffect(() => {
+        const menu = menuRef.current;
+        if (!menu) return;
+        menu.focus();
+        const readButtons = () => Array.from(menu.querySelectorAll<HTMLButtonElement>("button"));
+        const highlight = () => {
+            const buttons = readButtons();
+            buttons.forEach((button, index) => {
+                button.style.outline = index === activeIndex ? `2px solid ${theme.node.muted}` : "";
+                button.style.outlineOffset = "-2px";
+            });
+        };
+        highlight();
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                const buttons = readButtons();
+                if (!buttons.length) return;
+                setActiveIndex((current) => (current + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length);
+            } else if (event.key === "Enter") {
+                const buttons = readButtons();
+                const target = buttons[activeIndex];
+                if (target) {
+                    event.preventDefault();
+                    target.click();
+                }
+            } else if (event.key === "Escape") {
+                onClose();
+            }
+        };
+        menu.addEventListener("keydown", handleKeyDown);
+        return () => menu.removeEventListener("keydown", handleKeyDown);
+    }, [activeIndex, onClose, theme.node.muted]);
     return (
         <div
             ref={menuRef}
-            className="absolute z-[120] max-h-[70vh] w-[300px] overflow-y-auto rounded-[18px] border p-3 shadow-2xl backdrop-blur thin-scrollbar"
+            tabIndex={-1}
+            className="absolute z-[120] max-h-[70vh] w-[300px] overflow-y-auto rounded-[18px] border p-3 shadow-2xl backdrop-blur thin-scrollbar outline-none"
             data-canvas-no-zoom
             style={{ left: position.x, top: position.y, transform: `scale(${1 / scale})`, transformOrigin: "top left", background: theme.node.panel, borderColor: theme.node.stroke, color: theme.node.text }}
             onPointerDown={(event) => event.stopPropagation()}

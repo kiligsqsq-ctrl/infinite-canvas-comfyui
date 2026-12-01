@@ -182,6 +182,8 @@ export default {
         referenceImageReadFailed: "无法读取画布图片“{{title}}”",
         compare: { title: "图片对比", slider: "滑块对比", sideBySide: "并排对比", menu: "对比选中图片" },
 
+        shortcutSettings: { menu: "自定义快捷键", title: "自定义快捷键", undo: "撤销", redo: "重做", selectAll: "全选节点", copy: "复制节点", paste: "粘贴", delete: "删除选中", pressKeys: "请按组合键…", change: "修改", conflict: "与「{{action}}」冲突", modifierRequired: "必须包含 Ctrl/Alt 修饰键（删除键除外）", saved: "已保存", reset: "恢复默认", resetDone: "已恢复默认" },
+
         fragmentExport: "导出选中片段",
 
         fragmentImport: "导入片段",
@@ -197,6 +199,10 @@ export default {
         templates: { textToImage: "插入文生图模板", imageToVideo: "插入图生视频模板", inserted: "已插入模板", prompt: "一只在月光下的企鹅，极简卡通风格" },
 
         incompatibleConnection: "这个节点不能作为该生成节点的参考（类型不匹配）",
+
+        pinProject: "置顶画布",
+
+        unpinProject: "取消置顶",
 
         checkCanvas: "检查画布",
 

@@ -182,6 +182,8 @@ export default {
         referenceImageReadFailed: "Could not read canvas image “{{title}}”",
         compare: { title: "Image comparison", slider: "Slider", sideBySide: "Side by side", menu: "Compare selected images" },
 
+        shortcutSettings: { menu: "Customize shortcuts", title: "Customize shortcuts", undo: "Undo", redo: "Redo", selectAll: "Select all", copy: "Copy nodes", paste: "Paste", delete: "Delete selection", pressKeys: "Press a key combo…", change: "Change", conflict: "Conflicts with \"{{action}}\"", modifierRequired: "Must include Ctrl/Alt (except Delete)", saved: "Saved", reset: "Reset to defaults", resetDone: "Defaults restored" },
+
         fragmentExport: "Export selection",
 
         fragmentImport: "Import fragment",
@@ -197,6 +199,10 @@ export default {
         templates: { textToImage: "Insert text-to-image template", imageToVideo: "Insert image-to-video template", inserted: "Template inserted", prompt: "A penguin under the moonlight, minimalist cartoon style" },
 
         incompatibleConnection: "This node cannot be used as a reference for that generation node (kind mismatch)",
+
+        pinProject: "Pin canvas",
+
+        unpinProject: "Unpin canvas",
 
         checkCanvas: "Check canvas",
 

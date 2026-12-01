@@ -19,6 +19,7 @@ import { useAssetStore, type Asset } from "@/stores/use-asset-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { cropDataUrl, splitDataUrl, upscaleDataUrl } from "@/lib/canvas/canvas-image-data";
 import { analyzeCanvas, fixCanvasDiagnostics, type CanvasDiagnostic } from "@/lib/canvas/canvas-diagnostics";
+import { loadCanvasShortcuts, matchesShortcut, type CanvasShortcutMap } from "@/lib/canvas/canvas-shortcuts";
 import { resolveCanvasPerformanceDecision } from "@/lib/canvas/canvas-performance";
 import { fitNodeSize, nodeSizeFromRatio } from "@/lib/canvas/canvas-node-size";
 import { App, Button, Modal } from "antd";
@@ -31,6 +32,7 @@ import { CanvasMissingMediaModal, findMissingCanvasMedia, type MissingCanvasMedi
 import { CanvasNodeHistoryModal } from "@/components/canvas/canvas-node-history-modal";
 import { CanvasRadialMenu } from "@/components/canvas/canvas-radial-menu";
 import { CanvasImageCompareModal, type CompareImage } from "@/components/canvas/canvas-image-compare-modal";
+import { CanvasShortcutSettings } from "@/components/canvas/canvas-shortcut-settings";
 import { CanvasNodeContextMenu } from "@/components/canvas/canvas-context-menu";
 import { CanvasNodeAngleDialog, type CanvasImageAngleParams } from "@/components/canvas/canvas-node-angle-dialog";
 import { CanvasNodeCropDialog, type CanvasImageCropRect } from "@/components/canvas/canvas-node-crop-dialog";
@@ -269,6 +271,12 @@ function InfiniteCanvasPage() {
     const [canvasDiagnostics, setCanvasDiagnostics] = useState<CanvasDiagnostic[] | null>(null);
     const [radialMenu, setRadialMenu] = useState<{ x: number; y: number } | null>(null);
     const [compareImages, setCompareImages] = useState<[CompareImage, CompareImage] | null>(null);
+    const [canvasShortcuts, setCanvasShortcuts] = useState<CanvasShortcutMap>(() => loadCanvasShortcuts());
+    const [shortcutSettingsOpen, setShortcutSettingsOpen] = useState(false);
+    const canvasShortcutsRef = useRef(canvasShortcuts);
+    useEffect(() => {
+        canvasShortcutsRef.current = canvasShortcuts;
+    }, [canvasShortcuts]);
     const [runningNodeId, setRunningNodeId] = useState<string | null>(null);
     const [isMiniMapOpen, setIsMiniMapOpen] = useState(false);
     const [backgroundMode, setBackgroundMode] = useState<CanvasBackgroundMode>("lines");
@@ -1654,23 +1662,24 @@ function InfiniteCanvasPage() {
 
             const key = event.key.toLowerCase();
             const isModifierShortcut = event.metaKey || event.ctrlKey;
+            const shortcuts = canvasShortcutsRef.current;
 
             if (isModifierShortcut && key === "c" && window.getSelection()?.toString()) return;
 
-            if (isModifierShortcut && !event.altKey && key === "z") {
+            if (matchesShortcut(event, shortcuts.undo)) {
                 event.preventDefault();
                 if (event.shiftKey) redoCanvas();
                 else undoCanvas();
                 return;
             }
 
-            if (isModifierShortcut && !event.altKey && key === "y") {
+            if (matchesShortcut(event, shortcuts.redo)) {
                 event.preventDefault();
                 redoCanvas();
                 return;
             }
 
-            if (isModifierShortcut && !event.altKey && key === "a") {
+            if (matchesShortcut(event, shortcuts.selectAll)) {
                 event.preventDefault();
                 setSelectedNodeIds(new Set(nodesRef.current.map((node) => node.id)));
                 setSelectedConnectionId(null);
@@ -1679,19 +1688,19 @@ function InfiniteCanvasPage() {
                 return;
             }
 
-            if (isModifierShortcut && !event.altKey && key === "c") {
+            if (matchesShortcut(event, shortcuts.copy)) {
                 event.preventDefault();
                 copySelectedNodes();
                 return;
             }
 
-            if (isModifierShortcut && !event.altKey && key === "v") {
+            if (matchesShortcut(event, shortcuts.paste)) {
                 event.preventDefault();
                 if (!pasteCopiedNodes()) void pasteSystemClipboard();
                 return;
             }
 
-            if (event.key === "Delete" || event.key === "Backspace") {
+            if (matchesShortcut(event, shortcuts.delete)) {
                 if (selectedNodeIdsRef.current.size) {
                     event.preventDefault();
                     deleteNodes(new Set(selectedNodeIdsRef.current));
@@ -3316,6 +3325,7 @@ function InfiniteCanvasPage() {
                     onInsertTemplate={insertCanvasTemplate}
                     onExportFragment={exportSelectionFragment}
                     onImportFragment={() => fragmentInputRef.current?.click()}
+                    onOpenShortcutSettings={() => setShortcutSettingsOpen(true)}
                     saveState={saveState}
                 />
 
@@ -3666,6 +3676,7 @@ function InfiniteCanvasPage() {
 
                 {radialMenu ? <CanvasRadialMenu x={radialMenu.x} y={radialMenu.y} onSelect={createRadialNode} onClose={() => setRadialMenu(null)} /> : null}
                 {compareImages ? <CanvasImageCompareModal images={compareImages} onClose={() => setCompareImages(null)} /> : null}
+                <CanvasShortcutSettings open={shortcutSettingsOpen} shortcuts={canvasShortcuts} onClose={() => setShortcutSettingsOpen(false)} onChange={setCanvasShortcuts} />
                 <input
                     ref={fragmentInputRef}
                     type="file"

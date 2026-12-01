@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Clapperboard, Download, FileWarning, FolderOpen, Home, ImageDown, Images, Keyboard, LayoutTemplate, Menu, PanelLeftClose, PanelLeftOpen, Plus, Redo2, ShieldCheck, Trash2, Undo2, Upload } from "lucide-react";
+import { Clapperboard, Download, FileWarning, FolderOpen, Home, ImageDown, Images, Keyboard, LayoutTemplate, Menu, PanelLeftClose, PanelLeftOpen, Plus, Redo2, Settings2, ShieldCheck, Trash2, Undo2, Upload } from "lucide-react";
 import { Badge, Dropdown, Modal, Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
@@ -35,6 +35,7 @@ export function CanvasTopBar({
     onInsertTemplate,
     onExportFragment,
     onImportFragment,
+    onOpenShortcutSettings,
     onUndo,
     onRedo,
     projectId,
@@ -74,6 +75,7 @@ export function CanvasTopBar({
     onInsertTemplate?: (template: "text-to-image" | "image-to-video") => void;
     onExportFragment?: () => void;
     onImportFragment?: () => void;
+    onOpenShortcutSettings?: () => void;
     saveState?: "saving" | "saved";
 }) {
     const colorTheme = useThemeStore((state) => state.theme);
@@ -211,6 +213,7 @@ export function CanvasTopBar({
                                 { key: "redo", disabled: !canRedo, icon: <Redo2 className="size-4" />, label: <MenuLabel text={t("canvas.redo")} shortcut="⌘ ⇧ Z / ⌘ Y" />, onClick: onRedo },
                                 { type: "divider" },
                                 { key: "shortcuts", icon: <Keyboard className="size-4" />, label: t("canvas.shortcuts"), onClick: () => setShortcutsOpen(true) },
+                                { key: "shortcut-settings", icon: <Settings2 className="size-4" />, label: t("canvas.shortcutSettings.menu"), onClick: onOpenShortcutSettings },
                                 { key: "check-canvas", icon: <ShieldCheck className="size-4" />, label: t("canvas.checkCanvas"), onClick: onCheckCanvas },
                                 { type: "divider" },
                                 { key: "template-t2i", icon: <LayoutTemplate className="size-4" />, label: t("canvas.templates.textToImage"), onClick: () => onInsertTemplate?.("text-to-image") },

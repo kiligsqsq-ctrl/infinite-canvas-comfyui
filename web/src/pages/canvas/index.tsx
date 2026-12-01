@@ -75,11 +75,11 @@ export default function CanvasPage() {
         const sorted = [...filtered];
         switch (sortMode) {
             case "created":
-                return sorted.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+                return sorted.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.createdAt.localeCompare(a.createdAt));
             case "title":
-                return sorted.sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
+                return sorted.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || a.title.localeCompare(b.title, "zh-CN"));
             default:
-                return sorted.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+                return sorted.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt.localeCompare(a.updatedAt));
         }
     }, [keyword, projects, sortMode]);
 

@@ -78,6 +78,13 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
         throw new Error(`无法连接 ComfyUI（${comfyUrl}）。${hint}${errorDetail(error)}`);
     }
 
+    // Pre-flight check: a workflow with reference slots but zero connected media would otherwise fail inside ComfyUI
+    // with an unreadable error after all slot nodes get removed.
+    const referenceSlotCount = (mapping.imageSlots?.length || 0) + (mapping.videoSlots?.length || 0) + (mapping.audioSlots?.length || 0);
+    if (referenceSlotCount > 0 && images.length + videos.length + audios.length === 0) {
+        throw new Error(`这个工作流包含 ${referenceSlotCount} 个参考素材槽位，但本次生成没有连接任何参考素材。请先把图片/视频/音频连到生成节点上，再重新生成。`);
+    }
+
     setBinding(workflow, mapping.prompt, prompt);
     setBinding(workflow, mapping.duration, Math.max(1, Number(params.seconds) || 1));
     // Write the resolution first: custom width/height handling may remove the resolution node afterwards.
