@@ -75,7 +75,7 @@ export function ConnectionPath({
             {hovered && onDelete ? (
                 <g
                     transform={`translate(${scissorX} ${scissorY})`}
-                    style={{ cursor: "pointer" }}
+                    style={{ pointerEvents: "all", cursor: "pointer" }}
                     onPointerEnter={() => setHovered(true)}
                     onPointerLeave={() => setHovered(false)}
                     onClick={(event) => {
@@ -84,8 +84,10 @@ export function ConnectionPath({
                     }}
                     onPointerDown={(event) => event.stopPropagation()}
                 >
-                    <circle r="12" fill={theme.toolbar.panel} stroke={theme.node.activeStroke} strokeWidth="1.5" />
-                    <text x="0" y="0" dy="0.35em" textAnchor="middle" fontSize="12" fill={theme.node.text}>✂</text>
+                    <circle r="14" fill={theme.toolbar.panel} stroke={theme.node.activeStroke} strokeWidth="1.5" />
+                    <text x="0" y="0" dy="0.35em" textAnchor="middle" fontSize="13" fill={theme.node.text} style={{ pointerEvents: "none" }}>
+                        ✂
+                    </text>
                 </g>
             ) : null}
         </g>
