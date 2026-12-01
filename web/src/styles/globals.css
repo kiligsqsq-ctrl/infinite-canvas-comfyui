@@ -607,3 +607,12 @@
     border-radius: 0.6rem;
     font-size: 0.75rem;
 }
+/* Canvas performance mode: drop expensive effects on very large canvases. */
+[data-canvas-performance="performance"] *,
+[data-canvas-performance="performance"] *::before,
+[data-canvas-performance="performance"] *::after {
+    animation-duration: 0.001ms !important;
+    animation-delay: 0s !important;
+    transition-duration: 0.001ms !important;
+    backdrop-filter: none !important;
+}

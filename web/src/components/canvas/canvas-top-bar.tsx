@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, FileWarning, FolderOpen, Home, ImageDown, Images, Keyboard, Menu, PanelLeftClose, PanelLeftOpen, Plus, Redo2, Trash2, Undo2, Upload } from "lucide-react";
+import { Clapperboard, Download, FileWarning, FolderOpen, Home, ImageDown, Images, Keyboard, LayoutTemplate, Menu, PanelLeftClose, PanelLeftOpen, Plus, Redo2, ShieldCheck, Trash2, Undo2, Upload } from "lucide-react";
 import { Badge, Dropdown, Modal, Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
@@ -31,6 +31,10 @@ export function CanvasTopBar({
     onExportImage,
     onImportImage,
     onOpenPlugins,
+    onCheckCanvas,
+    onInsertTemplate,
+    onExportFragment,
+    onImportFragment,
     onUndo,
     onRedo,
     projectId,
@@ -66,6 +70,10 @@ export function CanvasTopBar({
     onRetryTask?: (originNodeId: string) => void;
     missingMediaCount: number;
     onOpenMissingMedia: () => void;
+    onCheckCanvas?: () => void;
+    onInsertTemplate?: (template: "text-to-image" | "image-to-video") => void;
+    onExportFragment?: () => void;
+    onImportFragment?: () => void;
     saveState?: "saving" | "saved";
 }) {
     const colorTheme = useThemeStore((state) => state.theme);
@@ -203,6 +211,13 @@ export function CanvasTopBar({
                                 { key: "redo", disabled: !canRedo, icon: <Redo2 className="size-4" />, label: <MenuLabel text={t("canvas.redo")} shortcut="⌘ ⇧ Z / ⌘ Y" />, onClick: onRedo },
                                 { type: "divider" },
                                 { key: "shortcuts", icon: <Keyboard className="size-4" />, label: t("canvas.shortcuts"), onClick: () => setShortcutsOpen(true) },
+                                { key: "check-canvas", icon: <ShieldCheck className="size-4" />, label: t("canvas.checkCanvas"), onClick: onCheckCanvas },
+                                { type: "divider" },
+                                { key: "template-t2i", icon: <LayoutTemplate className="size-4" />, label: t("canvas.templates.textToImage"), onClick: () => onInsertTemplate?.("text-to-image") },
+                                { key: "template-i2v", icon: <Clapperboard className="size-4" />, label: t("canvas.templates.imageToVideo"), onClick: () => onInsertTemplate?.("image-to-video") },
+                                { type: "divider" },
+                                { key: "fragment-export", icon: <Download className="size-4" />, label: t("canvas.fragmentExport"), disabled: !onExportFragment, onClick: onExportFragment },
+                                { key: "fragment-import", icon: <Upload className="size-4" />, label: t("canvas.fragmentImport"), disabled: !onImportFragment, onClick: onImportFragment },
                             ],
                         }}
                     >

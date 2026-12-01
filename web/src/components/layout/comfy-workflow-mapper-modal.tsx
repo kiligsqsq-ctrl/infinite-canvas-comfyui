@@ -32,7 +32,7 @@ export function ComfyWorkflowMapperModal({
     onClear: () => void;
     onClose: () => void;
 }) {
-    const { message } = App.useApp();
+    const { message, modal } = App.useApp();
     const { t } = useTranslation();
     const inputRef = useRef<HTMLInputElement>(null);
     const [loading, setLoading] = useState(false);
@@ -92,6 +92,16 @@ export function ComfyWorkflowMapperModal({
     const mediaCapability = detectedCapability !== "audio";
     const missingFields = [!mapping.prompt && t("config.workflowMapper.prompt"), videoCapability && !mapping.duration && t("config.workflowMapper.duration"), videoCapability && !mapping.ratio && t("config.workflowMapper.ratio"), mediaCapability && !mapping.resolution && t("config.workflowMapper.resolution"), !mapping.outputNodeId && t("config.workflowMapper.outputNode")].filter(Boolean) as string[];
     const missingRequiredFields = [!mapping.prompt && t("config.workflowMapper.prompt"), !mapping.outputNodeId && t("config.workflowMapper.outputNode")].filter(Boolean) as string[];
+    // Six-item import checklist (structure borrowed from T8-penguin-canvas `buildComfyWorkflowImportChecklist`).
+    const importChecklist = workflow
+        ? [
+              { id: "api-format", level: "ok" as const, label: "API 格式工作流", detail: `${Object.keys(workflow).length} 个节点` },
+              { id: "prompt", level: mapping.prompt ? ("ok" as const) : ("warn" as const), label: "提示词输入", detail: mapping.prompt ? "已映射" : "未映射" },
+              { id: "size", level: mapping.ratio || mapping.resolution ? ("ok" as const) : ("info" as const), label: "尺寸 / 分辨率输入", detail: mapping.ratio || mapping.resolution ? "已映射" : "未映射" },
+              { id: "model", level: "info" as const, label: "模型加载器", detail: "由工作流内的加载器决定" },
+              { id: "output", level: mapping.outputNodeId ? ("ok" as const) : ("warn" as const), label: "结果输出节点", detail: mapping.outputNodeId ? "已选择" : "未选择" },
+          ]
+        : [];
 
     const importWorkflow = async (file: File) => {
         try {
@@ -112,6 +122,28 @@ export function ComfyWorkflowMapperModal({
         }
     };
 
+    const loadSampleWorkflow = () => {
+        // Minimal standard text-to-image workflow (borrowed idea from T8's built-in sample) so users can test before importing their own.
+        const sample = {
+            "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "v1-5-pruned-emaonly.safetensors" } },
+            "2": { class_type: "CLIPTextEncode", inputs: { text: "a cute penguin, minimalist cartoon style", clip: ["1", 1] }, _meta: { title: "Positive" } },
+            "3": { class_type: "CLIPTextEncode", inputs: { text: "blurry, low quality", clip: ["1", 1] }, _meta: { title: "Negative" } },
+            "4": { class_type: "EmptyLatentImage", inputs: { width: 1024, height: 1024, batch_size: 1 } },
+            "5": { class_type: "KSampler", inputs: { seed: 42, steps: 20, cfg: 7, sampler_name: "euler", scheduler: "normal", denoise: 1, model: ["1", 0], positive: ["2", 0], negative: ["3", 0], latent_image: ["4", 0] } },
+            "6": { class_type: "VAEDecode", inputs: { samples: ["5", 0], vae: ["1", 2] } },
+            "7": { class_type: "SaveImage", inputs: { images: ["6", 0], filename_prefix: "canvas" }, _meta: { title: "Save Image" } },
+        } as unknown as ComfyWorkflow;
+        setWorkflow(sample);
+        setSourceFileName("sample-text-to-image.json");
+        setName(t("config.workflowMapper.sampleName"));
+        setMapping(guessMapping(sample, capability));
+        setDetectedCapability(guessWorkflowCapability(sample));
+        setAdvancedOpen(false);
+        setCompatibility(null);
+        setCompatibilityError("");
+        message.success(t("config.workflowMapper.sampleLoaded"));
+    };
+
     const checkCompatibility = async () => {
         if (!workflow) return;
         setCheckingCompatibility(true);
@@ -126,12 +158,8 @@ export function ComfyWorkflowMapperModal({
         }
     };
 
-    const save = async () => {
-        if (!workflow) return message.error(t("config.workflowMapper.importFirst"));
-        if (missingRequiredFields.length) {
-            setAdvancedOpen(true);
-            return message.error(t("config.workflowMapper.missingRequired", { fields: missingRequiredFields.join(t("config.workflowMapper.separator")) }));
-        }
+    const performSave = async () => {
+        if (!workflow) return;
         const normalizedMapping = {
             ...mapping,
             imageSlots: mapping.imageSlots.filter((binding) => binding.nodeId && binding.inputName),
@@ -150,6 +178,29 @@ export function ComfyWorkflowMapperModal({
         } finally {
             setSaving(false);
         }
+    };
+
+    const save = async () => {
+        if (!workflow) return message.error(t("config.workflowMapper.importFirst"));
+        if (missingRequiredFields.length) {
+            setAdvancedOpen(true);
+            return message.error(t("config.workflowMapper.missingRequired", { fields: missingRequiredFields.join(t("config.workflowMapper.separator")) }));
+        }
+        // Never silently rewrite the model capability: ask first when detection disagrees with the current type.
+        if (detectedCapability !== capability) {
+            modal.confirm({
+                title: t("config.workflowMapper.capabilityChangeTitle"),
+                content: t("config.workflowMapper.capabilityChangeContent", {
+                    from: t(`config.channelEditor.capabilities.${capability}`),
+                    to: t(`config.channelEditor.capabilities.${detectedCapability}`),
+                }),
+                okText: t("common.save"),
+                cancelText: t("common.cancel"),
+                onOk: () => void performSave(),
+            });
+            return;
+        }
+        await performSave();
     };
 
     const clear = () => {
@@ -189,6 +240,7 @@ export function ComfyWorkflowMapperModal({
                         <Button icon={<FileUp className="size-4" />} onClick={() => inputRef.current?.click()}>
                             {workflow ? t("config.workflowMapper.replaceFile") : t("config.workflowMapper.importFile")}
                         </Button>
+                        <Button onClick={loadSampleWorkflow}>{t("config.workflowMapper.sample")}</Button>
                         <Button icon={<ShieldCheck className="size-4" />} disabled={!workflow} loading={checkingCompatibility} onClick={() => void checkCompatibility()}>
                             {t("config.workflowMapper.checkCompatibility")}
                         </Button>
@@ -217,6 +269,15 @@ export function ComfyWorkflowMapperModal({
                                                     {label} ← {describeBinding(binding)}
                                                 </div>
                                             ))}
+                                    </div>
+                                    <div className="space-y-1 pt-1 text-xs">
+                                        {importChecklist.map((item) => (
+                                            <div key={item.id} className="flex items-center gap-2">
+                                                <span className={item.level === "ok" ? "text-emerald-500" : item.level === "warn" ? "text-amber-500" : "text-stone-400"}>{item.level === "ok" ? "✓" : item.level === "warn" ? "!" : "·"}</span>
+                                                <span className="font-medium">{item.label}</span>
+                                                <span className="opacity-70">{item.detail}</span>
+                                            </div>
+                                        ))}
                                     </div>
                                     {missingFields.length ? <div>{t("config.workflowMapper.missingSummary", { fields: missingFields.join(t("config.workflowMapper.separator")) })}</div> : null}
                                 </div>
@@ -360,18 +421,37 @@ function guessMapping(workflow: ComfyWorkflow, capability: WorkflowCapability): 
         .find(([, node]) => /save|preview|combine|output/i.test(`${node.class_type || ""} ${node._meta?.title || ""}`));
     const clean = (binding?: (typeof bindings)[number]) => (binding ? { nodeId: binding.nodeId, inputName: binding.inputName } : undefined);
     const workflowNodeIds = Object.keys(workflow);
-    const h3Conditioning = Object.entries(workflow).find(([, node]) => /minimax.*h3.*conditioning/i.test(`${node.class_type || ""} ${node._meta?.title || ""}`));
+    const h3Conditionings = Object.entries(workflow).filter(([, node]) => /minimax.*h3.*conditioning/i.test(`${node.class_type || ""} ${node._meta?.title || ""}`));
+    const h3Conditioning = h3Conditionings[0];
     const h3Prompt = h3Conditioning ? findUpstreamScalarBinding(workflow, h3Conditioning[1].inputs.prompt, /primitive.*string|string.*multiline|text/i) : undefined;
     const h3Duration = h3Conditioning ? findUpstreamScalarBinding(workflow, h3Conditioning[1].inputs.length, /primitive.*(float|int|number)|duration|seconds/i) : undefined;
-    const h3Slots = (pattern: RegExp, kind: "image" | "video" | "audio") => h3Conditioning ? linkedLoaderBindings(workflow, h3Conditioning[1], pattern, kind) : [];
+    // Two-pass H3 workflows may attach different slot counts to the 1st/2nd pass conditioning nodes;
+    // merge every conditioning so 9 images / 3 videos / 3 audios are all mapped.
+    const h3Slots = (pattern: RegExp, kind: "image" | "video" | "audio") => {
+        const byIndex = new Map<number, ComfyInputBinding>();
+        for (const [, node] of h3Conditionings) {
+            for (const binding of linkedLoaderBindings(workflow, node, pattern, kind)) {
+                if (!byIndex.has(binding.index)) byIndex.set(binding.index, { nodeId: binding.nodeId, inputName: binding.inputName });
+            }
+        }
+        return [...byIndex.entries()].sort(([left], [right]) => left - right).map(([, binding]) => binding);
+    };
     const h3ImageSlots = h3Slots(/^ref_images\.ref_image_(\d+)$/, "image");
     const h3VideoSlots = h3Slots(/^ref_videos\.ref_video_(\d+)$/, "video");
     const h3AudioSlots = h3Slots(/^ref_audios\.ref_audio_(\d+)$/, "audio");
+    const ratioBinding = clean(find(/aspect[_\s-]*ratio|(^|[_\s])ratio($|[_\s])/i));
+    // Resolution must match the input name only: ResolutionSelector's class_type contains "Resolution",
+    // which previously made ratio and resolution point at the same aspect_ratio input.
+    const findInput = (pattern: RegExp) => bindings.find((item) => pattern.test(item.inputName));
+    let resolutionBinding = clean(findInput(/megapixels?|(^|[_\s])resolution($|[_\s])|(^|[_\s])pixels?($|[_\s])/i));
+    if (resolutionBinding && ratioBinding && resolutionBinding.nodeId === ratioBinding.nodeId && resolutionBinding.inputName === ratioBinding.inputName) {
+        resolutionBinding = clean(findInput(/megapixels?/i));
+    }
     return {
         prompt: h3Prompt || clean(find(/(^|[_\s])(prompt|text|positive)($|[_\s])/i)),
         duration: h3Duration || clean(find(/(^|[_\s])(duration|seconds|length)($|[_\s])/i)),
-        ratio: clean(find(/aspect[_\s-]*ratio|(^|[_\s])ratio($|[_\s])/i)),
-        resolution: clean(find(/megapixels?|resolution|(^|[_\s])pixels?($|[_\s])/i)),
+        ratio: ratioBinding,
+        resolution: resolutionBinding,
         seed: clean(find(/seed/i)),
         imageSlots: h3ImageSlots.length ? h3ImageSlots : slots("image"),
         videoSlots: h3VideoSlots.length ? h3VideoSlots : slots("video"),
@@ -421,15 +501,15 @@ function linkedLoaderBindings(workflow: ComfyWorkflow, conditioning: ComfyWorkfl
         .map(([inputName, value]) => ({ match: inputName.match(pattern), value }))
         .filter((item): item is { match: RegExpMatchArray; value: unknown } => Boolean(item.match))
         .sort((a, b) => Number(a.match[1]) - Number(b.match[1]))
-        .map(({ value }) => {
+        .map(({ match, value }) => {
             if (!isWorkflowLink(value)) return undefined;
             const nodeId = String(value[0]);
             const node = workflow[nodeId];
             if (!node) return undefined;
             const inputName = Object.keys(node.inputs).find((name) => name.toLowerCase() === kind) || Object.keys(node.inputs).find((name) => new RegExp(kind, "i").test(name));
-            return inputName ? { nodeId, inputName } : undefined;
+            return inputName ? { nodeId, inputName, index: Number(match[1]) } : undefined;
         })
-        .filter((binding): binding is ComfyInputBinding => Boolean(binding));
+        .filter((binding): binding is ComfyInputBinding & { index: number } => Boolean(binding));
 }
 
 function isWorkflowLink(value: unknown): value is [string | number, number] {

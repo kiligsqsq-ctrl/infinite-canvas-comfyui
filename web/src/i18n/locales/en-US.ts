@@ -32,7 +32,7 @@ export default {
     settingsPanels: {
         common: { auto: "Auto", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high" },
         image: { title: "Image settings", quality: "Quality", size: "Size", align16: "Align to multiples of 16", align16Hint: "Round dimensions up to the next multiple of 16 after input", aspectRatio: "Aspect ratio", transparent: "Transparent background", transparentHint: "Generate an image without a background when supported by the model", count: "Image count", images: "{{count}} images" },
-        video: { title: "Video settings", quality: "Quality", megapixels: "First-pass resolution", customResolution: "Custom", size: "Size and ratio", seconds: "Seconds", resolution: "Resolution", ratio: "Aspect ratio", duration: "Duration", smart: "Smart", output: "Output", generateAudio: "Generate audio", watermark: "Add watermark", adaptive: "Adaptive", sizes: { landscape: "Landscape", portrait: "Portrait", square: "Square", widescreen: "Widescreen", tall: "Tall", auto: "Auto" }, ratios: { landscape: "Landscape", portrait: "Portrait", square: "Square", standardLandscape: "Standard landscape", standardPortrait: "Standard portrait", cinematic: "Cinematic", adaptive: "Adaptive" } },
+        video: { title: "Video settings", quality: "Quality", megapixels: "Resolution", customResolution: "Custom", size: "Size and ratio", seconds: "Seconds", resolution: "Resolution", ratio: "Aspect ratio", duration: "Duration", smart: "Smart", output: "Output", generateAudio: "Generate audio", watermark: "Add watermark", adaptive: "Adaptive", sizes: { landscape: "Landscape", portrait: "Portrait", square: "Square", widescreen: "Widescreen", tall: "Tall", auto: "Auto" }, ratios: { landscape: "Landscape", portrait: "Portrait", square: "Square", standardLandscape: "Standard landscape", standardPortrait: "Standard portrait", cinematic: "Cinematic", adaptive: "Adaptive" } },
         audio: { title: "Audio settings", voice: "Voice", format: "Format", speed: "Speed", instructions: "Voice instructions", instructionsPlaceholder: "For example: natural, warm, and suitable for narration." },
         text: { title: "Text settings", reasoning: "Reasoning effort" },
         model: { select: "Select model", assign: "Assign a model for {{capability}} in the provider settings", noMatch: "No matching {{capability}} models", addFirst: "Add a provider and models in Settings first", capabilities: { image: "image generation", video: "video", text: "text", audio: "audio" } },
@@ -180,6 +180,28 @@ export default {
         zoom: "Zoom canvas",
         referenceResourceMissing: "Canvas asset “{{title}}” no longer exists",
         referenceImageReadFailed: "Could not read canvas image “{{title}}”",
+        compare: { title: "Image comparison", slider: "Slider", sideBySide: "Side by side", menu: "Compare selected images" },
+
+        fragmentExport: "Export selection",
+
+        fragmentImport: "Import fragment",
+
+        fragmentEmpty: "No nodes to export",
+
+        fragmentImported: "Imported {{count}} node(s)",
+
+        fragmentInvalid: "Unable to parse the fragment file",
+
+        radial: { image: "Image", text: "Text", video: "Video", audio: "Audio", config: "Generation config", group: "Group", hint: "Hold to add a node" },
+
+        templates: { textToImage: "Insert text-to-image template", imageToVideo: "Insert image-to-video template", inserted: "Template inserted", prompt: "A penguin under the moonlight, minimalist cartoon style" },
+
+        incompatibleConnection: "This node cannot be used as a reference for that generation node (kind mismatch)",
+
+        checkCanvas: "Check canvas",
+
+        check: { title: "Canvas check", empty: "No problems found", focus: "Focus", fix: "Fix all", fixed: "Fixed {{count}} issue(s)", level: { error: "Error", warning: "Warning", info: "Info" } },
+
         switchProject: "Switch canvas",
         history: { title: "Generation history", empty: "No earlier versions yet", noPreview: "No preview" },
         searchProjects: "Search canvases",
@@ -219,7 +241,7 @@ export default {
             collapseGroup: "Collapse group",
             expandGroup: "Expand group",
             groupCollapsed: "Group collapsed",
-            untitled: "Untitled node", renameHint: "Double-click to rename the node", group: "Group", nodeCount: "{{count}} nodes", generating: "Generating", failed: "Generation failed", retry: "Retry", missingPlugin: "Plugin missing", missingPluginDescription: "The plugin for node type “{{type}}” is not installed or enabled", generateImage: "Generate image from text", generate: "Generate", editText: "Double-click to edit text", emptyImage: "Empty image node", emptyVideo: "Empty video node", emptyAudio: "Empty audio node", audio: "Audio", batchExpanded: "Image group expanded", batchCollapsed: "Image group collapsed", createCopy: "Create copy", setPrimary: "Set as primary",
+            untitled: "Untitled node", renameHint: "Double-click to rename the node", group: "Group", nodeCount: "{{count}} nodes", referenceImage: "Image {{index}}", referenceVideo: "Video {{index}}", referenceAudio: "Audio {{index}}", generating: "Generating", failed: "Generation failed", retry: "Retry", missingPlugin: "Plugin missing", missingPluginDescription: "The plugin for node type “{{type}}” is not installed or enabled", generateImage: "Generate image from text", generate: "Generate", editText: "Double-click to edit text", emptyImage: "Empty image node", emptyVideo: "Empty video node", emptyAudio: "Empty audio node", audio: "Audio", batchExpanded: "Image group expanded", batchCollapsed: "Image group collapsed", createCopy: "Create copy", setPrimary: "Set as primary",
         },
         sidePanel: {
             canvas: "Canvas", assets: "Assets", prompts: "Prompt Library", resize: "Resize left panel", elements: "Canvas elements", select: "Select", searchNodes: "Search nodes", focusNode: "Focus node", preview: "Large preview", noNodes: "No nodes on this canvas", clearAll: "Clear all", selected: "{{count}} selected", exporting: "Exporting selected elements…", exportName: "canvas-elements-{{count}}", exported: "Exported {{count}} elements", exportFailed: "Export failed. Try again.",
@@ -540,6 +562,14 @@ export default {
             outputNode: "Result output node", selectNode: "Select a node", clear: "Remove mapping", importFirst: "Import a workflow JSON first", promptRequired: "Select the prompt input", outputRequired: "Select the result output node", missingRequired: "Map these required fields first: {{fields}}", saved: "Workflow mapping saved", saveFailed: "Failed to save workflow mapping",
             miniMaxDetected: "MiniMax-H3 API workflow detected", mappingDetected: "Workflow inputs detected", mappedSummary: "Mapped: {{fields}}", slotSummary: "Reference slots: {{images}} images, {{videos}} videos, {{audios}} audio files", missingSummary: "Still needs manual mapping: {{fields}}", separator: ", ", none: "none",
             detectedCapability: "Detected as: {{capability}} workflow",
+            sample: "Load sample",
+
+            sampleLoaded: "Sample workflow loaded",
+
+            sampleName: "Sample text-to-image",
+
+            capabilityChangeTitle: "Change workflow type?",
+            capabilityChangeContent: "This looks like a {{to}} workflow. Saving will change the model from {{from}} to {{to}}. Continue?",
             advancedOptions: "Advanced (manual mapping)",
             autoHint: "Mapping is detected automatically and normally needs no manual changes. At generation time only media connected on the canvas is used, and unused reference slots are removed from the workflow.",
             checkCompatibility: "Check this ComfyUI", nodesReady: "Compatible: all {{count}} required node types are installed", nodesMissing: "This ComfyUI is missing {{count}} node types", compatibilityFailed: "Could not check ComfyUI nodes", compatibilityConnectionHint: "Check the endpoint, ComfyUI status, and CORS settings", modelFilesNotChecked: "This checks node types only. Confirm model, VAE, CLIP, LoRA, and other files inside ComfyUI separately.",

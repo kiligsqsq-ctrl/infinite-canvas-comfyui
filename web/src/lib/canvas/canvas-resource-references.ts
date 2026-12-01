@@ -52,20 +52,26 @@ export async function resolveCanvasReferenceImages(references: CanvasResourceRef
 }
 
 export function getMentionResourceNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
-    const configInputs = getConnectedConfigResourceNodes(nodeId, nodes, connections);
-    if (configInputs.length) return configInputs;
-    const ownInputs = getContextResourceNodes(nodeId, nodes, connections);
-    if (ownInputs.length) return ownInputs;
+    const merged = mergeResourceNodes(getConnectedConfigResourceNodes(nodeId, nodes, connections), getContextResourceNodes(nodeId, nodes, connections));
+    if (merged.length) return merged;
     const node = nodes.find((item) => item.id === nodeId);
     return node && isResourceNode(node) ? [node] : [];
 }
 
 export function getGenerationResourceNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
-    const configInputs = getConnectedConfigResourceNodes(nodeId, nodes, connections);
-    if (configInputs.length) return configInputs;
-    const ownInputs = getContextResourceNodes(nodeId, nodes, connections);
-    if (ownInputs.length) return ownInputs;
-    return [];
+    // Merge the config-node references with the node's direct incoming references: keeping only one path silently
+    // dropped directly connected media (or duplicated it when the same asset was connected twice).
+    return mergeResourceNodes(getConnectedConfigResourceNodes(nodeId, nodes, connections), getContextResourceNodes(nodeId, nodes, connections));
+}
+
+function mergeResourceNodes(...groups: CanvasNodeData[][]) {
+    const byId = new Map<string, CanvasNodeData>();
+    for (const group of groups) {
+        for (const node of group) {
+            if (!byId.has(node.id)) byId.set(node.id, node);
+        }
+    }
+    return [...byId.values()].sort((a, b) => a.position.y - b.position.y || a.position.x - b.position.x);
 }
 
 export function buildReferenceConnectionLabels(targetNodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
@@ -77,11 +83,14 @@ export function buildReferenceConnectionLabels(targetNodeId: string, nodes: Canv
 }
 
 function getContextResourceNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
-    return connections
-        .filter((connection) => connection.toNodeId === nodeId)
-        .map((connection) => nodes.find((node) => node.id === connection.fromNodeId))
-        .filter((node): node is CanvasNodeData => Boolean(node && isResourceNode(node)))
-        .sort((a, b) => a.position.y - b.position.y || a.position.x - b.position.x);
+    const byId = new Map<string, CanvasNodeData>();
+    for (const connection of connections) {
+        if (connection.toNodeId !== nodeId) continue;
+        const source = nodes.find((node) => node.id === connection.fromNodeId);
+        // Duplicate edges to the same media node must not count as multiple references.
+        if (source && isResourceNode(source) && !byId.has(source.id)) byId.set(source.id, source);
+    }
+    return [...byId.values()].sort((a, b) => a.position.y - b.position.y || a.position.x - b.position.x);
 }
 
 function getConnectedConfigResourceNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {

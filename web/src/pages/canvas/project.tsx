@@ -18,6 +18,8 @@ import { canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { cropDataUrl, splitDataUrl, upscaleDataUrl } from "@/lib/canvas/canvas-image-data";
+import { analyzeCanvas, fixCanvasDiagnostics, type CanvasDiagnostic } from "@/lib/canvas/canvas-diagnostics";
+import { resolveCanvasPerformanceDecision } from "@/lib/canvas/canvas-performance";
 import { fitNodeSize, nodeSizeFromRatio } from "@/lib/canvas/canvas-node-size";
 import { App, Button, Modal } from "antd";
 import { NODE_DEFAULT_SIZE, getNodeSpec } from "@/constant/canvas";
@@ -27,6 +29,8 @@ import { CanvasConfigNodePanel } from "@/components/canvas/canvas-config-node-pa
 import { CanvasGenerationPreviewModal } from "@/components/canvas/canvas-generation-preview-modal";
 import { CanvasMissingMediaModal, findMissingCanvasMedia, type MissingCanvasMedia } from "@/components/canvas/canvas-missing-media-modal";
 import { CanvasNodeHistoryModal } from "@/components/canvas/canvas-node-history-modal";
+import { CanvasRadialMenu } from "@/components/canvas/canvas-radial-menu";
+import { CanvasImageCompareModal, type CompareImage } from "@/components/canvas/canvas-image-compare-modal";
 import { CanvasNodeContextMenu } from "@/components/canvas/canvas-context-menu";
 import { CanvasNodeAngleDialog, type CanvasImageAngleParams } from "@/components/canvas/canvas-node-angle-dialog";
 import { CanvasNodeCropDialog, type CanvasImageCropRect } from "@/components/canvas/canvas-node-crop-dialog";
@@ -47,7 +51,7 @@ import { useCanvasOps } from "@/pages/canvas/hooks/use-canvas-ops";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useGenerationTaskStore } from "@/stores/use-generation-task-store";
 import { usePluginHost } from "@/pages/canvas/hooks/use-plugin-host";
-import { buildNodeMentionReferences, buildReferenceConnectionLabels, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import { buildNodeMentionReferences, buildReferenceConnectionLabels, getGenerationResourceNodes, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 import { buildCanvasGenerationPreview, type CanvasGenerationPreviewData } from "@/lib/canvas/canvas-generation-preview";
 import { applyNodeConfigPatch, audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
@@ -161,6 +165,31 @@ export default function CanvasPage() {
     return <InfiniteCanvasPage />;
 }
 
+// Port-kind compatibility, adapted from T8-penguin-canvas `portTypes`: media sources must feed a compatible target.
+const CONNECTION_SOURCE_KINDS: Record<string, "image" | "video" | "audio" | "text"> = {
+    [CanvasNodeType.Image]: "image",
+    [CanvasNodeType.Video]: "video",
+    [CanvasNodeType.Audio]: "audio",
+    [CanvasNodeType.Text]: "text",
+};
+const CONNECTION_ACCEPTED_KINDS: Record<string, ReadonlyArray<"image" | "video" | "audio" | "text">> = {
+    [CanvasNodeType.Image]: ["image", "text"],
+    [CanvasNodeType.Video]: ["image", "video", "audio", "text"],
+    [CanvasNodeType.Audio]: ["audio", "text"],
+    // Text generation also accepts images as vision input (LLM image questions).
+    [CanvasNodeType.Text]: ["text", "image"],
+    [CanvasNodeType.Config]: ["image", "video", "audio", "text"],
+};
+
+function isConnectionKindCompatible(fromNode?: CanvasNodeData, toNode?: CanvasNodeData) {
+    if (!fromNode || !toNode) return true;
+    const accepted = CONNECTION_ACCEPTED_KINDS[String(toNode.type)];
+    const sourceKind = CONNECTION_SOURCE_KINDS[String(fromNode.type)];
+    // Unknown/plugin nodes and groups are not restricted.
+    if (!accepted || !sourceKind) return true;
+    return accepted.includes(sourceKind);
+}
+
 function InfiniteCanvasPage() {
     const { message, modal } = App.useApp();
     const { t } = useTranslation();
@@ -237,6 +266,9 @@ function InfiniteCanvasPage() {
     const [nodeCreatePosition, setNodeCreatePosition] = useState<Position | null>(null);
     const [alignmentGuides, setAlignmentGuides] = useState<{ x: number[]; y: number[] }>({ x: [], y: [] });
     const [historyNodeId, setHistoryNodeId] = useState<string | null>(null);
+    const [canvasDiagnostics, setCanvasDiagnostics] = useState<CanvasDiagnostic[] | null>(null);
+    const [radialMenu, setRadialMenu] = useState<{ x: number; y: number } | null>(null);
+    const [compareImages, setCompareImages] = useState<[CompareImage, CompareImage] | null>(null);
     const [runningNodeId, setRunningNodeId] = useState<string | null>(null);
     const [isMiniMapOpen, setIsMiniMapOpen] = useState(false);
     const [backgroundMode, setBackgroundMode] = useState<CanvasBackgroundMode>("lines");
@@ -559,6 +591,13 @@ function InfiniteCanvasPage() {
                 return;
             }
             const { fromNodeId, toNodeId } = connection;
+            const fromNode = nodesRef.current.find((node) => node.id === fromNodeId);
+            const toNode = nodesRef.current.find((node) => node.id === toNodeId);
+            // Port-kind guard (adapted from T8 portTypes): audio/video sources must not feed image generation, etc.
+            if (!isConnectionKindCompatible(fromNode, toNode)) {
+                message.warning(t("canvas.incompatibleConnection"));
+                return;
+            }
             const exists = connectionsRef.current.some((conn) => conn.fromNodeId === fromNodeId && conn.toNodeId === toNodeId);
             if (!exists) {
                 setConnections((prev) => [...prev, { id: `conn-${Date.now()}`, fromNodeId, toNodeId }]);
@@ -575,6 +614,13 @@ function InfiniteCanvasPage() {
             const connection = normalizeConnection(pending.connection.nodeId, newNode.id, [...nodesRef.current, newNode], pending.connection.handleType);
             if (!connection) {
                 message.warning(t("canvas.projectPage.configConnection"));
+                return;
+            }
+            const allNodes = [...nodesRef.current, newNode];
+            const fromNode = allNodes.find((node) => node.id === connection.fromNodeId);
+            const toNode = allNodes.find((node) => node.id === connection.toNodeId);
+            if (!isConnectionKindCompatible(fromNode, toNode)) {
+                message.warning(t("canvas.incompatibleConnection"));
                 return;
             }
             setNodes((prev) => [...prev, newNode]);
@@ -1254,6 +1300,7 @@ function InfiniteCanvasPage() {
     );
 
     const handleNodeMouseDown = useCallback((event: ReactMouseEvent, nodeId: string) => {
+        if (event.button !== 0) return;
         event.stopPropagation();
         if (nodesRef.current.find((node) => node.id === nodeId)?.metadata?.locked) return;
         // Capture already selected the node; this only starts dragging, with a fallback selection if capture did not run.
@@ -1688,6 +1735,7 @@ function InfiniteCanvasPage() {
 
     const handleConnectStart = useCallback(
         (event: ReactMouseEvent, nodeId: string, handleType: "source" | "target") => {
+            if (event.button !== 0) return;
             event.stopPropagation();
             setMouseWorld(screenToCanvas(event.clientX, event.clientY));
             setConnecting({ nodeId, handleType });
@@ -3005,6 +3053,143 @@ function InfiniteCanvasPage() {
         navigate(`/canvas/${projectId}`, { replace: true });
     }, [handleAssetInsert, navigate, projectId, projectLoaded, searchParams]);
 
+    const canvasPerformance = useMemo(
+        () =>
+            resolveCanvasPerformanceDecision("auto", {
+                nodeCount: nodes.length,
+                edgeCount: connections.length,
+                heavyMediaCount: nodes.filter((node) => node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio).length,
+                hardwareConcurrency: typeof navigator !== "undefined" ? navigator.hardwareConcurrency : undefined,
+                deviceMemoryGb: typeof navigator !== "undefined" ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory : undefined,
+                prefersReducedMotion: typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(prefers-reduced-motion: reduce)").matches : false,
+            }),
+        [connections.length, nodes],
+    );
+
+    const checkCanvas = useCallback(() => {
+        setCanvasDiagnostics(analyzeCanvas(nodesRef.current, connectionsRef.current));
+    }, []);
+
+    // Two selected images -> context-menu comparison.
+    const compareSelectedImages = useMemo(() => {
+        const selected = nodes.filter((node) => selectedNodeIds.has(node.id) && node.type === CanvasNodeType.Image && node.metadata?.content);
+        return selected.length === 2 ? selected : [];
+    }, [nodes, selectedNodeIds]);
+
+    // Template insertion, adapted from T8-penguin-canvas `canvasTemplates`.
+    const insertCanvasTemplate = useCallback(
+        (template: "text-to-image" | "image-to-video") => {
+            const center = getCanvasCenter();
+            const text = createCanvasNode(CanvasNodeType.Text, { x: center.x - 380, y: center.y - 90 }, { content: t("canvas.templates.prompt"), status: NODE_STATUS_SUCCESS });
+            const image = createCanvasNode(CanvasNodeType.Image, { x: center.x, y: center.y - 90 });
+            const nodesToAdd = [text, image];
+            const connectionsToAdd: CanvasConnection[] = [{ id: nanoid(), fromNodeId: text.id, toNodeId: image.id }];
+            if (template === "image-to-video") {
+                const video = createCanvasNode(CanvasNodeType.Video, { x: center.x + 380, y: center.y - 90 });
+                nodesToAdd.push(video);
+                connectionsToAdd.push({ id: nanoid(), fromNodeId: image.id, toNodeId: video.id });
+            }
+            setNodes((prev) => [...prev, ...nodesToAdd]);
+            setConnections((prev) => [...prev, ...connectionsToAdd]);
+            setSelectedNodeIds(new Set(nodesToAdd.map((node) => node.id)));
+            setSelectedConnectionId(null);
+            message.success(t("canvas.templates.inserted"));
+        },
+        [getCanvasCenter, message, setConnections, setNodes, t],
+    );
+
+    // Radial quick-add, adapted from T8-penguin-canvas `radialMenu`.
+    const createRadialNode = useCallback((type: CanvasNodeType) => {
+        if (!radialMenu) return;
+        const position = screenToCanvas(radialMenu.x, radialMenu.y);
+        const node = createCanvasNode(type, position);
+        setNodes((prev) => [...prev, node]);
+        setSelectedNodeIds(new Set([node.id]));
+        setSelectedConnectionId(null);
+        setRadialMenu(null);
+        if (type !== CanvasNodeType.Text && type !== CanvasNodeType.Audio && type !== CanvasNodeType.Group) setDialogNodeId(node.id);
+    }, [radialMenu, screenToCanvas, setNodes]);
+
+    // Selected-node fragments (export/import), adapted from T8's workflow fragment resources.
+    const fragmentInputRef = useRef<HTMLInputElement>(null);
+
+    const exportSelectionFragment = useCallback(() => {
+        const selected = nodesRef.current.filter((node) => selectedNodeIdsRef.current.has(node.id));
+        if (!selected.length) {
+            message.warning(t("canvas.fragmentEmpty"));
+            return;
+        }
+        const ids = new Set(selected.map((node) => node.id));
+        const connections = connectionsRef.current.filter((connection) => ids.has(connection.fromNodeId) && ids.has(connection.toNodeId));
+        const payload = { version: 1, nodes: selected, connections };
+        saveAs(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }), `canvas-fragment-${Date.now()}.json`);
+    }, [message, t]);
+
+    const importSelectionFragment = useCallback(
+        async (file?: File) => {
+            if (!file) return;
+            try {
+                const parsed = JSON.parse(await file.text()) as { nodes?: CanvasNodeData[]; connections?: CanvasConnection[] };
+                const incomingNodes = (Array.isArray(parsed?.nodes) ? parsed.nodes : []).filter((node): node is CanvasNodeData => Boolean(node && typeof node === "object" && typeof node.type === "string" && typeof node.id === "string" && node.position && Number.isFinite(node.position.x) && Number.isFinite(node.position.y)));
+                const incomingConnections = Array.isArray(parsed?.connections) ? parsed.connections : [];
+                if (!incomingNodes.length) {
+                    message.warning(t("canvas.fragmentEmpty"));
+                    return;
+                }
+                const idMap = new Map<string, string>();
+                incomingNodes.forEach((node) => idMap.set(node.id, nanoid()));
+                const center = getCanvasCenter();
+                const minX = Math.min(...incomingNodes.map((node) => node.position.x));
+                const minY = Math.min(...incomingNodes.map((node) => node.position.y));
+                const clonedNodes = incomingNodes.map((node) => ({
+                    ...node,
+                    id: idMap.get(node.id)!,
+                    position: { x: node.position.x - minX + center.x, y: node.position.y - minY + center.y },
+                    metadata: node.metadata ? { ...node.metadata, status: NODE_STATUS_IDLE, errorDetails: undefined } : node.metadata,
+                }));
+                const clonedConnections = incomingConnections.flatMap((connection) => {
+                    const fromNodeId = idMap.get(connection.fromNodeId);
+                    const toNodeId = idMap.get(connection.toNodeId);
+                    return fromNodeId && toNodeId ? [{ id: nanoid(), fromNodeId, toNodeId }] : [];
+                });
+                setNodes((prev) => [...prev, ...clonedNodes]);
+                setConnections((prev) => [...prev, ...clonedConnections]);
+                setSelectedNodeIds(new Set(clonedNodes.map((node) => node.id)));
+                setSelectedConnectionId(null);
+                message.success(t("canvas.fragmentImported", { count: clonedNodes.length }));
+            } catch {
+                message.error(t("canvas.fragmentInvalid"));
+            }
+        },
+        [getCanvasCenter, message, setConnections, setNodes, t],
+    );
+
+    const fixCanvasIssues = useCallback(() => {
+        if (!canvasDiagnostics?.length) return;
+        const result = fixCanvasDiagnostics(nodesRef.current, connectionsRef.current, canvasDiagnostics);
+        if (result.fixedCount) {
+            setNodes(result.nodes);
+            setConnections(result.connections);
+            message.success(t("canvas.check.fixed", { count: result.fixedCount }));
+        }
+        setCanvasDiagnostics(null);
+    }, [canvasDiagnostics, message, setConnections, setNodes, t]);
+
+    // Warn before leaving while the canvas is still saving.
+    const saveStateRef = useRef(saveState);
+    useEffect(() => {
+        saveStateRef.current = saveState;
+    }, [saveState]);
+    useEffect(() => {
+        const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+            if (saveStateRef.current !== "saving") return;
+            event.preventDefault();
+            event.returnValue = "";
+        };
+        window.addEventListener("beforeunload", handleBeforeUnload);
+        return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+    }, []);
+
     // Memoize every callback and render function passed to CanvasNode.
     // CanvasNode uses React.memo, but new prop references would invalidate it on every render and rerender every node
     // during click, hover, or viewport changes, which is especially expensive for Markdown. These useCallback values
@@ -3024,6 +3209,20 @@ function InfiniteCanvasPage() {
         setContextMenu({ type: "node", x: event.clientX, y: event.clientY, nodeId });
     }, []);
 
+    // Numbered references for the node prompt panel (图片1..N / 视频1..N / 音频1..N).
+    // Uses the same resource list as generation, so what the panel shows is exactly what gets sent to the workflow.
+    const buildNodeReferences = useCallback((nodeId: string) => {
+        const upstream = getGenerationResourceNodes(nodeId, nodesRef.current, connectionsRef.current);
+        const counters = { image: 0, video: 0, audio: 0 };
+        return upstream.flatMap((node) => {
+            if (!node.metadata?.content) return [];
+            const kind: "image" | "video" | "audio" | null = node.type === CanvasNodeType.Video ? "video" : node.type === CanvasNodeType.Audio ? "audio" : node.type === CanvasNodeType.Image ? "image" : null;
+            if (!kind) return [];
+            counters[kind] += 1;
+            return [{ kind, index: counters[kind], url: node.metadata.content }];
+        });
+    }, []);
+
     const renderNodePanel = useCallback(
         (panelNode: CanvasNodeData) =>
             getNodeDefinition(panelNode.type)?.Panel ? (
@@ -3040,6 +3239,7 @@ function InfiniteCanvasPage() {
                     node={panelNode}
                     isRunning={runningNodeId === panelNode.id}
                     mentionReferences={mentionReferencesByNodeId.get(panelNode.id) || EMPTY_REFERENCES}
+                    references={buildNodeReferences(panelNode.id)}
                     onPromptChange={handleNodePromptChange}
                     onConfigChange={handleConfigNodeChange}
                     onGenerate={handleGenerateNode}
@@ -3052,7 +3252,7 @@ function InfiniteCanvasPage() {
                     }}
                 />
             ),
-        [configInputsById, confirmStopGeneration, handleConfigNodeChange, handleGenerateNode, handleNodePromptChange, handlePreviewGeneration, mentionReferencesByNodeId, renderPluginPanel, runningNodeId],
+        [buildNodeReferences, configInputsById, confirmStopGeneration, handleConfigNodeChange, handleGenerateNode, handleNodePromptChange, handlePreviewGeneration, mentionReferencesByNodeId, renderPluginPanel, runningNodeId],
     );
 
     const renderNodeContentPanel = useCallback(
@@ -3112,6 +3312,10 @@ function InfiniteCanvasPage() {
                     }}
                     missingMediaCount={missingMedia.length}
                     onOpenMissingMedia={() => setMissingMediaOpen(true)}
+                    onCheckCanvas={checkCanvas}
+                    onInsertTemplate={insertCanvasTemplate}
+                    onExportFragment={exportSelectionFragment}
+                    onImportFragment={() => fragmentInputRef.current?.click()}
                     saveState={saveState}
                 />
 
@@ -3119,6 +3323,7 @@ function InfiniteCanvasPage() {
                     containerRef={containerRef}
                     viewport={viewport}
                     tool={canvasTool}
+                    performanceMode={canvasPerformance.effective}
                     backgroundMode={backgroundMode}
                     onViewportChange={(next) => {
                         setViewport(next);
@@ -3130,6 +3335,7 @@ function InfiniteCanvasPage() {
                         setContextMenu(null);
                         setNodeCreatePosition(screenToCanvas(event.clientX, event.clientY));
                     }}
+                    onCanvasLongPress={(clientX, clientY) => setRadialMenu({ x: clientX, y: clientY })}
                     onContextMenu={preventCanvasContextMenu}
                     onDrop={handleDrop}
                 >
@@ -3340,6 +3546,17 @@ function InfiniteCanvasPage() {
                             arrangeSelectedNodes();
                             setContextMenu(null);
                         }}
+                        canCompare={compareSelectedImages.length === 2}
+                        onCompare={() => {
+                            const [firstImage, secondImage] = compareSelectedImages;
+                            if (firstImage && secondImage) {
+                                setCompareImages([
+                                    { id: firstImage.id, title: firstImage.title || firstImage.id, url: firstImage.metadata?.content || "" },
+                                    { id: secondImage.id, title: secondImage.title || secondImage.id, url: secondImage.metadata?.content || "" },
+                                ]);
+                            }
+                            setContextMenu(null);
+                        }}
                     />
                 ) : null}
 
@@ -3407,6 +3624,59 @@ function InfiniteCanvasPage() {
                 >
                     <p className="text-sm opacity-60">{t("canvas.projectPage.clearDescription")}</p>
                 </Modal>
+
+                <Modal open={canvasDiagnostics !== null} onCancel={() => setCanvasDiagnostics(null)} footer={null} title={t("canvas.check.title")} width={620} destroyOnHidden>
+                    {canvasDiagnostics?.length ? (
+                        <>
+                            <ul className="max-h-[60vh] space-y-2 overflow-y-auto pt-1">
+                                {canvasDiagnostics.map((diagnostic) => (
+                                    <li key={diagnostic.id} className="flex items-start gap-2 rounded-lg border border-stone-200 p-2 text-sm dark:border-stone-700">
+                                        <span className={`mt-0.5 shrink-0 text-xs font-medium ${diagnostic.severity === "error" ? "text-red-500" : diagnostic.severity === "warning" ? "text-amber-500" : "text-stone-400"}`}>
+                                            {t(`canvas.check.level.${diagnostic.severity}`)}
+                                        </span>
+                                        <span className="min-w-0 flex-1">
+                                            <span className="font-medium">{diagnostic.title}</span>：{diagnostic.detail}
+                                        </span>
+                                        {diagnostic.nodeIds.length ? (
+                                            <Button
+                                                size="small"
+                                                onClick={() => {
+                                                    setCanvasDiagnostics(null);
+                                                    focusNode(diagnostic.nodeIds[0]);
+                                                }}
+                                            >
+                                                {t("canvas.check.focus")}
+                                            </Button>
+                                        ) : null}
+                                    </li>
+                                ))}
+                            </ul>
+                            {canvasDiagnostics.some((diagnostic) => diagnostic.fixability === "automatic") ? (
+                                <div className="mt-3 flex justify-end">
+                                    <Button type="primary" onClick={fixCanvasIssues}>
+                                        {t("canvas.check.fix")}
+                                    </Button>
+                                </div>
+                            ) : null}
+                        </>
+                    ) : (
+                        <div className="py-8 text-center text-sm text-stone-500">{t("canvas.check.empty")}</div>
+                    )}
+                </Modal>
+
+                {radialMenu ? <CanvasRadialMenu x={radialMenu.x} y={radialMenu.y} onSelect={createRadialNode} onClose={() => setRadialMenu(null)} /> : null}
+                {compareImages ? <CanvasImageCompareModal images={compareImages} onClose={() => setCompareImages(null)} /> : null}
+                <input
+                    ref={fragmentInputRef}
+                    type="file"
+                    accept="application/json,.json"
+                    className="hidden"
+                    onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (file) void importSelectionFragment(file);
+                        event.target.value = "";
+                    }}
+                />
 
                 <AssetPickerModal open={assetPickerOpen} onInsert={handleAssetInsert} onClose={() => setAssetPickerOpen(false)} />
             </section>

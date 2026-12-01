@@ -32,7 +32,17 @@ export type VideoGenerationTask = { id: string; provider: "openai" | "seedance" 
 export type VideoGenerationTaskState = { status: "pending" } | { status: "completed"; result: VideoGenerationResult } | { status: "failed"; error: string };
 
 /** ComfyUI workflow results run to completion while the task is created, then use the shared task interface. */
-const comfyVideoResults = new Map<string, VideoGenerationResult>();
+const comfyVideoResults = new Map<string, { result: VideoGenerationResult; createdAt: number }>();
+const COMFY_VIDEO_RESULT_TTL = 10 * 60 * 1000;
+
+function storeComfyVideoResult(id: string, result: VideoGenerationResult) {
+    const now = Date.now();
+    // Cancelled/abandoned tasks never poll their result, so prune stale blobs to avoid a memory leak.
+    for (const [key, entry] of comfyVideoResults) {
+        if (now - entry.createdAt > COMFY_VIDEO_RESULT_TTL) comfyVideoResults.delete(key);
+    }
+    comfyVideoResults.set(id, { result, createdAt: now });
+}
 
 function aiApiUrl(config: AiConfig, path: string) {
     return buildApiUrl(config.baseUrl, path);
@@ -77,10 +87,10 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
 
 export async function pollVideoGenerationTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationTaskState> {
     if (task.provider === "comfyui") {
-        const result = comfyVideoResults.get(task.id);
-        if (!result) return { status: "failed", error: apiText("videoGenerationFailed") };
+        const entry = comfyVideoResults.get(task.id);
+        if (!entry) return { status: "failed", error: apiText("videoGenerationFailed") };
         comfyVideoResults.delete(task.id);
-        return { status: "completed", result };
+        return { status: "completed", result: entry.result };
     }
     const requestConfig = resolveModelRequestConfig(config, task.model);
     assertVideoConfig(requestConfig, requestConfig.model);
@@ -116,7 +126,7 @@ async function createComfyVideoTask(config: AiConfig, model: string, workflowId:
         }),
     };
     const id = nanoid();
-    comfyVideoResults.set(id, result);
+    storeComfyVideoResult(id, result);
     return { id, provider: "comfyui", model };
 }
 

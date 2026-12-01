@@ -61,10 +61,11 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
 
     setBinding(workflow, mapping.prompt, prompt);
     setBinding(workflow, mapping.duration, Math.max(1, Number(params.seconds) || 1));
-    const requestedSize = String(params.ratio || params.size || "1:1");
-    if (!applyCustomDimensions(workflow, mapping.ratio, requestedSize)) setRatioBinding(workflow, mapping.ratio, requestedSize);
+    // Write the resolution first: custom width/height handling may remove the resolution node afterwards.
     const resolution = Number.parseFloat(String(params.resolution || ""));
     setBinding(workflow, mapping.resolution, Number.isFinite(resolution) ? resolution : params.resolution);
+    const requestedSize = String(params.ratio || params.size || "1:1");
+    if (!applyCustomDimensions(workflow, mapping.ratio, requestedSize)) setRatioBinding(workflow, mapping.ratio, requestedSize);
     setBinding(workflow, mapping.seed, Math.floor(Math.random() * Number.MAX_SAFE_INTEGER));
 
     await applySlots(workflow, mapping.imageSlots || [], images, "image", comfyUrl, headers, signal);
@@ -169,6 +170,8 @@ function applyCustomDimensions(workflow: ComfyWorkflow, binding: ComfyInputBindi
 
 function setRatioBinding(workflow: ComfyWorkflow, binding: ComfyInputBinding | undefined, value: string) {
     if (!binding) return;
+    // Only ratio-shaped values belong in aspect_ratio inputs; custom sizes must go through applyCustomDimensions.
+    if (!/^\d+:\d+$/.test(value)) return;
     const labels: Record<string, string> = {
         "1:1": "1:1 (Square)",
         "2:3": "2:3 (Portrait Photo)",
@@ -226,13 +229,20 @@ async function uploadInput(value: string | ComfyMediaReference, kind: "image" | 
 async function mediaBlob(media: { url: string; blob?: Blob }, label: string, signal?: AbortSignal) {
     if (media.blob instanceof Blob) return media.blob;
     if (!media.url) throw new Error(`${label}没有可读取的文件`);
-    const response = await fetch(media.url, { signal });
+    let response: Response;
+    try {
+        response = await fetch(media.url, { signal });
+    } catch (error) {
+        if (signal?.aborted) throw error;
+        throw new Error(`读取${label}失败：${describeNetworkError(error instanceof Error ? error.message : String(error))}`);
+    }
     if (!response.ok) throw new Error(`读取${label}失败（HTTP ${response.status}）`);
     return response.blob();
 }
 
 async function waitForComfyOutput(comfyUrl: string, headers: Record<string, string>, promptId: string, outputNodeId: string, capability: Exclude<ModelCapability, "text">, signal?: AbortSignal) {
-    const deadline = Date.now() + 3_600_000;
+    const startedAt = Date.now();
+    const deadline = startedAt + 3_600_000;
     for (;;) {
         if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
         let history: Record<string, unknown>;
@@ -252,15 +262,42 @@ async function waitForComfyOutput(comfyUrl: string, headers: Record<string, stri
             if (file) return file;
             if (status?.completed === true || status?.status_str === "success") throw new Error(`输出节点 ${outputNodeId} 没有返回${capabilityLabel(capability)}文件`);
         }
+        // A task missing from both history and the queue will never appear (ComfyUI restarted or queue cleared).
+        // Only judge loss when the queue format is recognizable; unknown formats keep waiting on history.
+        if (Date.now() - startedAt > 30_000) {
+            try {
+                const queue = (await axios.get<{ queue_running?: unknown[]; queue_pending?: unknown[] }>(`${comfyUrl}/queue`, { headers, signal })).data;
+                const entries = [...(queue.queue_running || []), ...(queue.queue_pending || [])];
+                const recognized = entries.filter((item): item is unknown[] => Array.isArray(item) && item.length > 1);
+                const unknownFormat = entries.length > 0 && recognized.length === 0;
+                if (!unknownFormat) {
+                    const inQueue = recognized.some((item) => String(item[1]) === String(promptId));
+                    if (!inQueue) throw new Error("ComfyUI 任务已丢失（可能 ComfyUI 重启或队列被清空），请重新生成");
+                }
+            } catch (error) {
+                if (error instanceof Error && error.message.includes("任务已丢失")) throw error;
+                // A failed queue check is non-fatal; keep waiting on history.
+            }
+        }
         if (Date.now() >= deadline) throw new Error("ComfyUI 工作流等待超时");
         await delay(2500, signal);
     }
 }
 
 function findOutputFile(files: unknown[], capability: Exclude<ModelCapability, "text">): ComfyOutputFile | null {
-    const pattern = capability === "image" ? /\.(png|jpe?g|webp|gif)(\?.*)?$/i : capability === "audio" ? /\.(mp3|wav|flac|ogg|m4a|aac)(\?.*)?$/i : /\.(mp4|mov|webm|mkv)(\?.*)?$/i;
+    // gif/webp animated outputs are video-ish (VHS); still images are png/jpeg/webp stills.
+    const imagePattern = /\.(png|jpe?g|bmp)(\?.*)?$/i;
+    const pattern = capability === "image" ? imagePattern : capability === "audio" ? /\.(mp3|wav|flac|ogg|m4a|aac)(\?.*)?$/i : /\.(mp4|mov|webm|mkv|gif|webp)(\?.*)?$/i;
     const candidates = files.filter((file): file is ComfyOutputFile => Boolean(file && typeof file === "object" && "filename" in file && typeof (file as ComfyOutputFile).filename === "string"));
-    return candidates.find((file) => pattern.test(file.filename)) || candidates[0] || null;
+    const matched = candidates.find((file) => pattern.test(file.filename));
+    if (matched) return matched;
+    // Never fall back to an image preview for video/audio results; accept other non-image files (VHS animated formats).
+    if (capability !== "image" && candidates.length) {
+        const nonImage = candidates.filter((file) => !imagePattern.test(file.filename));
+        if (nonImage.length) return nonImage[0];
+        throw new Error(`输出节点返回的文件不是${capabilityLabel(capability)}格式：${candidates.map((file) => file.filename).slice(0, 3).join("、")}`);
+    }
+    return candidates[0] || null;
 }
 
 function historyError(messages: unknown[] | undefined) {

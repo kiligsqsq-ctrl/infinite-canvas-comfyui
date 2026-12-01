@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowUp, ClipboardCheck, LoaderCircle, Maximize2, Square } from "lucide-react";
+import { ArrowUp, ClipboardCheck, LoaderCircle, Maximize2, Music2, Square } from "lucide-react";
 import { Button, Modal, Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
 
@@ -17,6 +17,12 @@ import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-refer
 
 export type CanvasNodeGenerationMode = CanvasGenerationMode;
 
+export type CanvasNodeReferenceItem = {
+    kind: "image" | "video" | "audio";
+    index: number;
+    url: string;
+};
+
 type CanvasNodePromptPanelProps = {
     node: CanvasNodeData;
     isRunning: boolean;
@@ -26,11 +32,12 @@ type CanvasNodePromptPanelProps = {
     onPreview: (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => void;
     onStop: (nodeId: string) => void;
     mentionReferences?: CanvasResourceReference[];
+    references?: CanvasNodeReferenceItem[];
     onImageSettingsOpenChange?: (open: boolean) => void;
     modeOverride?: CanvasNodeGenerationMode; // Plugin nodes set their generation type through useBuiltinPanel.mode.
 };
 
-export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfigChange, onGenerate, onPreview, onStop, mentionReferences = [], onImageSettingsOpenChange, modeOverride }: CanvasNodePromptPanelProps) {
+export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfigChange, onGenerate, onPreview, onStop, mentionReferences = [], references = [], onImageSettingsOpenChange, modeOverride }: CanvasNodePromptPanelProps) {
     const { t } = useTranslation();
     const globalConfig = useEffectiveConfig();
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
@@ -74,6 +81,31 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
             onPointerDown={(event) => event.stopPropagation()}
             onWheel={(event) => event.stopPropagation()}
         >
+            {references.length ? (
+                <div className="mb-2 flex flex-wrap items-center gap-1.5">
+                    {references.map((item) => {
+                        const label = t(item.kind === "image" ? "canvas.node.referenceImage" : item.kind === "video" ? "canvas.node.referenceVideo" : "canvas.node.referenceAudio", { index: item.index });
+                        return (
+                            <div key={`${item.kind}-${item.index}`} className="flex w-14 shrink-0 flex-col items-center gap-0.5" title={label}>
+                                <div className="size-12 overflow-hidden rounded-lg border" style={{ borderColor: theme.node.stroke, background: theme.node.fill }}>
+                                    {item.kind === "image" ? (
+                                        <img src={item.url} alt="" className="h-full w-full object-cover" />
+                                    ) : item.kind === "video" ? (
+                                        <video src={item.url} muted playsInline preload="metadata" className="h-full w-full object-cover" />
+                                    ) : (
+                                        <div className="grid h-full w-full place-items-center" style={{ color: theme.node.muted }}>
+                                            <Music2 className="size-4" />
+                                        </div>
+                                    )}
+                                </div>
+                                <span className="w-full truncate text-center text-[10px] leading-none" style={{ color: theme.node.muted }}>
+                                    {label}
+                                </span>
+                            </div>
+                        );
+                    })}
+                </div>
+            ) : null}
             <CanvasPromptChipInput
                 value={prompt}
                 references={mentionReferences}

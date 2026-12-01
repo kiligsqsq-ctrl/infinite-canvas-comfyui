@@ -5,6 +5,13 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Long-pressing empty canvas should open the radial menu; the top-bar menu should export/import node fragments; right-clicking two selected images should offer "Compare selected images" with slider / side-by-side modes.
+- Connection kinds: dragging an audio node onto an image node should be blocked with a hint; the canvas top-bar menu should offer text-to-image / image-to-video templates; the workflow import dialog should offer a "Load sample" button.
+- ComfyUI reference slots: after re-importing the H3 two-pass workflow the mapping should show 9 images / 3 videos / 3 audios; N canvas references should fill exactly N slots and remove the rest (no duplicates, no missing references); prompt-panel numbering must match generation order.
+- Canvas check: the top-bar menu item should detect dangling/self/duplicate edges, invalid positions and isolated nodes with focus + fix-all; closing while saving should warn; large canvases should fall back to the performance mode; workflow import should show the six-item checklist.
+- The video settings group is now titled "Resolution" (no first-pass wording) with 0.x MP presets and dimension hints; canvas prompt panels show numbered reference thumbnails that map to workflow slots in connection order.
+- Interaction fixes: middle-button pan should end on release, restore the cursor, not clear selection, and work over video/audio/panel areas; releasing Space/Ctrl should not nudge the viewport; middle button should not drag nodes/connections/resize handles.
+- ComfyUI fixes: after re-importing the H3 workflow JSON, resolution should map to megapixels (no longer colliding with aspect_ratio), custom resolutions should not throw missing-node errors, lost tasks should fail fast instead of waiting an hour, and video outputs should not store preview images.
 - Workflow type detection: an image-editing workflow that contains MiniMax-H3 nodes should be detected as image, not video; duration/ratio hints should only appear for video workflows; re-uploading the JSON should restore the capability of workflows that were mislabeled.
 - ComfyUI failure messages: errors should now name the failing stage (connect / upload media / submit workflow / query progress / download result) and explain the cause in Chinese instead of just "Failed to fetch".
 - Canvas interaction state cleanup: releasing Space/Ctrl should end the pan immediately and restore the cursor; leaving the window while marquee-selecting or dragging a node should not leave the selection rectangle or sticky drag state; zooming mid-drag should not make the node jump.

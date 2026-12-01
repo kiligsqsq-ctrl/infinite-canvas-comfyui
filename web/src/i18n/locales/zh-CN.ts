@@ -32,7 +32,7 @@ export default {
     settingsPanels: {
         common: { auto: "自动", low: "低", medium: "中", high: "高", xhigh: "极高" },
         image: { title: "图像设置", quality: "质量", size: "尺寸", align16: "16 倍数对齐", align16Hint: "输入完成后自动向上补成 16 的倍数", aspectRatio: "宽高比", transparent: "透明背景", transparentHint: "开启后生成无背景的透明图像（仅部分模型可用）", count: "生成张数", images: "{{count}} 张" },
-        video: { title: "视频设置", quality: "清晰度", megapixels: "一采分辨率", customResolution: "自定义", size: "尺寸与比例", seconds: "秒数", resolution: "分辨率", ratio: "比例", duration: "时长", smart: "智能", output: "输出", generateAudio: "生成声音", watermark: "添加水印", adaptive: "自适应", sizes: { landscape: "横屏", portrait: "竖屏", square: "方形", widescreen: "宽屏", tall: "长图", auto: "自动" }, ratios: { landscape: "横屏", portrait: "竖屏", square: "方形", standardLandscape: "标准横屏", standardPortrait: "标准竖屏", cinematic: "宽银幕", adaptive: "自适应" } },
+        video: { title: "视频设置", quality: "清晰度", megapixels: "分辨率", customResolution: "自定义", size: "尺寸与比例", seconds: "秒数", resolution: "分辨率", ratio: "比例", duration: "时长", smart: "智能", output: "输出", generateAudio: "生成声音", watermark: "添加水印", adaptive: "自适应", sizes: { landscape: "横屏", portrait: "竖屏", square: "方形", widescreen: "宽屏", tall: "长图", auto: "自动" }, ratios: { landscape: "横屏", portrait: "竖屏", square: "方形", standardLandscape: "标准横屏", standardPortrait: "标准竖屏", cinematic: "宽银幕", adaptive: "自适应" } },
         audio: { title: "音频设置", voice: "声音", format: "格式", speed: "语速", instructions: "声音指令", instructionsPlaceholder: "例如：自然、温暖、适合旁白。" },
         text: { title: "文本设置", reasoning: "推理强度" },
         model: { select: "选择模型", assign: "请先在渠道里为{{capability}}指定模型", noMatch: "暂无匹配的{{capability}}模型", addFirst: "请先到配置里添加渠道和模型", capabilities: { image: "生图", video: "视频", text: "文本", audio: "音频" } },
@@ -180,6 +180,28 @@ export default {
         zoom: "放大/缩小画布",
         referenceResourceMissing: "画布素材“{{title}}”已不存在",
         referenceImageReadFailed: "无法读取画布图片“{{title}}”",
+        compare: { title: "图片对比", slider: "滑块对比", sideBySide: "并排对比", menu: "对比选中图片" },
+
+        fragmentExport: "导出选中片段",
+
+        fragmentImport: "导入片段",
+
+        fragmentEmpty: "没有可导出的节点",
+
+        fragmentImported: "已导入 {{count}} 个节点",
+
+        fragmentInvalid: "片段文件无法解析",
+
+        radial: { image: "图片", text: "文本", video: "视频", audio: "音频", config: "生成配置", group: "分组", hint: "长按画布添加节点" },
+
+        templates: { textToImage: "插入文生图模板", imageToVideo: "插入图生视频模板", inserted: "已插入模板", prompt: "一只在月光下的企鹅，极简卡通风格" },
+
+        incompatibleConnection: "这个节点不能作为该生成节点的参考（类型不匹配）",
+
+        checkCanvas: "检查画布",
+
+        check: { title: "画布检查", empty: "没有发现问题", focus: "定位", fix: "一键修复", fixed: "已修复 {{count}} 处问题", level: { error: "错误", warning: "警告", info: "提示" } },
+
         switchProject: "切换画布",
         history: { title: "生成历史", empty: "暂无历史版本", noPreview: "无预览" },
         searchProjects: "搜索画布",
@@ -219,7 +241,7 @@ export default {
             collapseGroup: "折叠分组",
             expandGroup: "展开分组",
             groupCollapsed: "分组已折叠",
-            untitled: "未命名节点", renameHint: "双击修改节点名称", group: "组", nodeCount: "{{count}} 个节点", generating: "生成中", failed: "生成失败", retry: "重试", missingPlugin: "缺少插件", missingPluginDescription: "节点类型“{{type}}”的插件未安装或未启用", generateImage: "用文本生图", generate: "生图", editText: "双击编辑文字", emptyImage: "空图片节点", emptyVideo: "空视频节点", emptyAudio: "空音频节点", audio: "音频", batchExpanded: "图片组已展开", batchCollapsed: "图片组已收起", createCopy: "创建副本", setPrimary: "设为主图",
+            untitled: "未命名节点", renameHint: "双击修改节点名称", group: "组", nodeCount: "{{count}} 个节点", referenceImage: "图片{{index}}", referenceVideo: "视频{{index}}", referenceAudio: "音频{{index}}", generating: "生成中", failed: "生成失败", retry: "重试", missingPlugin: "缺少插件", missingPluginDescription: "节点类型“{{type}}”的插件未安装或未启用", generateImage: "用文本生图", generate: "生图", editText: "双击编辑文字", emptyImage: "空图片节点", emptyVideo: "空视频节点", emptyAudio: "空音频节点", audio: "音频", batchExpanded: "图片组已展开", batchCollapsed: "图片组已收起", createCopy: "创建副本", setPrimary: "设为主图",
         },
         sidePanel: {
             canvas: "画布", assets: "资产", prompts: "提示词库", resize: "调整左侧面板宽度", elements: "画布元素", select: "选择", searchNodes: "搜索节点", focusNode: "定位到节点", preview: "放大预览", noNodes: "画布暂无节点", clearAll: "取消全选", selected: "已选 {{count}}", exporting: "正在导出选中元素…", exportName: "画布元素-{{count}}个", exported: "已导出 {{count}} 个元素", exportFailed: "导出失败，请重试",
@@ -540,6 +562,14 @@ export default {
             outputNode: "结果输出节点", selectNode: "选择节点", clear: "解除当前映射", importFirst: "请先导入工作流 JSON", promptRequired: "请选择提示词输入位置", outputRequired: "请选择结果输出节点", missingRequired: "请先补齐这些必要位置：{{fields}}", saved: "工作流映射已保存", saveFailed: "工作流映射保存失败",
             miniMaxDetected: "已识别 MiniMax-H3 API 工作流", mappingDetected: "已完成工作流自动识别", mappedSummary: "已找到：{{fields}}", slotSummary: "参考槽位：{{images}} 图、{{videos}} 视频、{{audios}} 音频", missingSummary: "仍需手动指定：{{fields}}", separator: "、", none: "暂无",
             detectedCapability: "自动识别为：{{capability}}工作流",
+            sample: "载入示例",
+
+            sampleLoaded: "已载入示例工作流",
+
+            sampleName: "示例文生图",
+
+            capabilityChangeTitle: "切换工作流类型？",
+            capabilityChangeContent: "识别结果是「{{to}}」工作流，保存会把该模型从「{{from}}」改成「{{to}}」，是否继续？",
             advancedOptions: "高级选项（手动调整映射）",
             autoHint: "已自动完成映射，通常无需手动调整；生成时只使用画布实际连接的素材，未连接的参考槽位会自动从工作流中移除。",
             checkCompatibility: "检查当前 ComfyUI", nodesReady: "兼容：所需 {{count}} 种节点均已安装", nodesMissing: "当前 ComfyUI 缺少 {{count}} 种节点", compatibilityFailed: "无法检查 ComfyUI 节点", compatibilityConnectionHint: "请确认接口地址、ComfyUI 启动状态和 CORS 设置", modelFilesNotChecked: "这里只检查节点类型；模型、VAE、CLIP、LoRA 等文件仍需在 ComfyUI 中自行确认。",
