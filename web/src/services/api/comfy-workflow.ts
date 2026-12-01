@@ -284,11 +284,24 @@ async function waitForComfyOutput(comfyUrl: string, headers: Record<string, stri
         if (entry) {
             const status = entry.status as { status_str?: string; completed?: boolean; messages?: unknown[] } | undefined;
             if (status?.status_str === "error") throw new Error(`ComfyUI 执行失败：${historyError(status.messages)}`);
-            const output = (entry.outputs as Record<string, Record<string, unknown>> | undefined)?.[outputNodeId];
-            const files = output ? Object.values(output).flatMap((value) => (Array.isArray(value) ? value : [])) : [];
+            const outputs = entry.outputs as Record<string, unknown> | undefined;
+            const output = outputs?.[outputNodeId];
+            const files = collectOutputFiles(output);
             const file = findOutputFile(files, capability);
             if (file) return file;
-            if (status?.completed === true || status?.status_str === "success") throw new Error(`输出节点 ${outputNodeId} 没有返回${capabilityLabel(capability)}文件`);
+            // The mapped output node may be disabled/bypassed; fall back to any output file the job produced.
+            const fallbackFile = findOutputFile(collectOutputFiles(outputs), capability);
+            if (fallbackFile) return fallbackFile;
+            if (status?.completed === true || status?.status_str === "success") {
+                const summary = Object.entries(outputs || {})
+                    .map(([nodeId, value]) => {
+                        const names = collectOutputFiles(value).flatMap((item) => ((item as { filename?: string }).filename ? [(item as { filename: string }).filename] : []));
+                        return `${nodeId}: ${names.length ? names.slice(0, 2).join("、") : "空"}`;
+                    })
+                    .slice(0, 6)
+                    .join("；");
+                throw new Error(`输出节点 ${outputNodeId} 没有返回${capabilityLabel(capability)}文件（ComfyUI 实际输出：${summary || "无"}）。请确认工作流里的保存节点没有被禁用，或到 ComfyUI 里查看该任务。`);
+            }
         }
         // A task missing from both history and the queue will never appear (ComfyUI restarted or queue cleared).
         // Only judge loss when the queue format is recognizable; unknown formats keep waiting on history.
@@ -310,6 +323,25 @@ async function waitForComfyOutput(comfyUrl: string, headers: Record<string, stri
         if (Date.now() >= deadline) throw new Error("ComfyUI 工作流等待超时");
         await delay(2500, signal);
     }
+}
+
+function collectOutputFiles(output: unknown): unknown[] {
+    const files: unknown[] = [];
+    const visit = (value: unknown) => {
+        if (Array.isArray(value)) {
+            value.forEach(visit);
+            return;
+        }
+        if (!value || typeof value !== "object") return;
+        const record = value as Record<string, unknown>;
+        if (typeof record.filename === "string") {
+            files.push(record);
+            return;
+        }
+        Object.values(record).forEach(visit);
+    };
+    visit(output);
+    return files;
 }
 
 function findOutputFile(files: unknown[], capability: Exclude<ModelCapability, "text">): ComfyOutputFile | null {
