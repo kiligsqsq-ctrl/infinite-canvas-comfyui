@@ -22,6 +22,10 @@ export async function deleteComfyWorkflowPreset(id: string) {
 export function parseComfyWorkflow(value: unknown): ComfyWorkflow {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("工作流 JSON 根节点必须是对象");
     const workflow = value as Record<string, unknown>;
+    // ComfyUI's front-end "save" format (nodes/links arrays) is not the API format this app runs.
+    if (Array.isArray(workflow.nodes) && (Array.isArray(workflow.links) || (workflow.links && typeof workflow.links === "object"))) {
+        throw new Error("这是 ComfyUI 前端保存的工作流（UI 格式），不是 API 格式。请在 ComfyUI 里用「工作流 → 导出（API）」重新导出 JSON，再导入到这里。");
+    }
     const entries = Object.entries(workflow);
     if (!entries.length) throw new Error("工作流中没有节点");
     for (const [nodeId, node] of entries) {
