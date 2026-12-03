@@ -2,6 +2,8 @@
 
 ## Unreleased
 
++ [修复] 二采放大倍数识别：工作流里的 scale_by 来自链接（如 PrimitiveFloat「二采放大倍数」）时，之前读不到、二采预览会误显示 target_megapixels；现在会沿链接读取数值（例如 1.5×）。
+
 + [改进] 导入 ComfyUI 前端保存格式（UI 格式）的工作流时，给出明确中文提示：请在 ComfyUI 里用「工作流 → 导出（API）」重新导出后再导入（此前只报“格式不正确”）。
 
 + [新增] 普通 ComfyUI 工作流的尺寸映射：自动识别 EmptyLatentImage / EmptyHunyuanLatentVideo / ImageToVideo 等节点的 width/height（此前只支持 ResolutionSelector 结构），FLUX / SDXL / Wan 等文生图和文生视频工作流现在选比例、分辨率会真正生效。
