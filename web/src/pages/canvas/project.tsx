@@ -39,7 +39,7 @@ import { CanvasNodeCropDialog, type CanvasImageCropRect } from "@/components/can
 import { CanvasNodeMaskEditDialog, type CanvasImageMaskEditPayload } from "@/components/canvas/canvas-node-mask-edit-dialog";
 import { CanvasNodeSplitDialog, type CanvasImageSplitParams } from "@/components/canvas/canvas-node-split-dialog";
 import { CanvasNodeUpscaleDialog, type CanvasImageUpscaleParams } from "@/components/canvas/canvas-node-upscale-dialog";
-import { buildNodeGenerationContext, buildNodeGenerationInputs, buildNodeResponseMessages, hydrateNodeGenerationContext, type NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
+import { buildNodeGenerationContext, buildNodeGenerationInputs, buildNodeResponseMessages, hydrateNodeGenerationContext, shouldIncludeAllVideoReferences, type NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
 import { CanvasNodeHoverToolbar, CanvasNodeInfoModal } from "@/components/canvas/canvas-node-hover-toolbar";
 import { InfiniteCanvas } from "@/components/canvas/infinite-canvas";
 import { Minimap } from "@/components/canvas/canvas-mini-map";
@@ -157,6 +157,7 @@ function generationModeForNode(node?: CanvasNodeData): CanvasNodeGenerationMode 
 
 export default function CanvasPage() {
     const [mounted, setMounted] = useState(false);
+    const { id = "" } = useParams<{ id: string }>();
 
     useEffect(() => {
         setMounted(true);
@@ -164,7 +165,7 @@ export default function CanvasPage() {
 
     if (!mounted) return <CanvasRefreshShell />;
 
-    return <InfiniteCanvasPage />;
+    return <InfiniteCanvasPage key={id} projectId={id} />;
 }
 
 // Port-kind compatibility, adapted from T8-penguin-canvas `portTypes`: media sources must feed a compatible target.
@@ -192,15 +193,13 @@ function isConnectionKindCompatible(fromNode?: CanvasNodeData, toNode?: CanvasNo
     return accepted.includes(sourceKind);
 }
 
-function InfiniteCanvasPage() {
+function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const { message, modal } = App.useApp();
     const { t } = useTranslation();
     // Subscribe to the registry version so plugin registration changes rerender the canvas.
     const nodeRegistryVersion = useNodeRegistryVersion((state) => state.version);
-    const params = useParams<{ id: string }>();
     const navigate = useNavigate();
     const [searchParams] = useSearchParams();
-    const projectId = params.id || "";
     const handledAssetIdRef = useRef("");
     const containerRef = useRef<HTMLDivElement>(null);
     const imageInputRef = useRef<HTMLInputElement>(null);
@@ -285,7 +284,6 @@ function InfiniteCanvasPage() {
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [missingMediaOpen, setMissingMediaOpen] = useState(false);
     const [projectLoaded, setProjectLoaded] = useState(false);
-    const [saveState, setSaveState] = useState<"saved" | "saving">("saved");
     const [toolbarNodeId, setToolbarNodeId] = useState<string | null>(null);
     const [nodeImageSettingsOpen, setNodeImageSettingsOpen] = useState(false);
     const [dialogNodeId, setDialogNodeId] = useState<string | null>(null);
@@ -433,9 +431,11 @@ function InfiniteCanvasPage() {
             return;
         }
 
+        let active = true;
         const restore = async () => {
             const restoredNodes = await hydrateCanvasImages(resetInterruptedGeneration(project.nodes));
             const restoredSessions = await hydrateAssistantImages(project.chatSessions || []);
+            if (!active) return;
             setNodes(restoredNodes);
             setConnections(project.connections);
             setChatSessions(restoredSessions);
@@ -460,6 +460,7 @@ function InfiniteCanvasPage() {
             setProjectLoaded(true);
         };
         void restore();
+        return () => { active = false; };
     }, [hydrated, navigate, openProject, projectId]);
 
     useEffect(() => {
@@ -498,10 +499,7 @@ function InfiniteCanvasPage() {
 
     useEffect(() => {
         if (!projectLoaded || historyPausedRef.current) return;
-        setSaveState("saving");
         updateProject(projectId, { nodes, connections, chatSessions, activeChatId, backgroundMode, showImageInfo });
-        const timer = window.setTimeout(() => setSaveState("saved"), 600);
-        return () => window.clearTimeout(timer);
     }, [activeChatId, backgroundMode, chatSessions, connections, nodes, projectId, projectLoaded, showImageInfo, updateProject]);
 
     useEffect(() => {
@@ -515,10 +513,13 @@ function InfiniteCanvasPage() {
             updateProject(projectId, { viewport: viewportRef.current });
             viewportSaveTimerRef.current = null;
         }, 500);
-        return () => {
-            if (viewportSaveTimerRef.current) clearTimeout(viewportSaveTimerRef.current);
-        };
     }, [projectId, projectLoaded, updateProject, viewport]);
+    useEffect(() => () => {
+        if (!viewportSaveTimerRef.current) return;
+        clearTimeout(viewportSaveTimerRef.current);
+        viewportSaveTimerRef.current = null;
+        updateProject(projectId, { viewport: viewportRef.current });
+    }, [projectId, updateProject]);
 
     useLayoutEffect(() => {
         nodesRef.current = nodes;
@@ -2377,8 +2378,9 @@ function InfiniteCanvasPage() {
             const editingTextNode = mode === "text" && Boolean(sourceTextContent);
             let generationContext: Awaited<ReturnType<typeof hydrateNodeGenerationContext>>;
             try {
+                const includeAllConnected = mode === "video" && await shouldIncludeAllVideoReferences(generationConfig);
                 generationContext = await hydrateNodeGenerationContext(
-                    buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, editingTextNode ? t("canvas.projectPage.editTextPrompt", { source: sourceTextContent, prompt }) : prompt),
+                    buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, editingTextNode ? t("canvas.projectPage.editTextPrompt", { source: sourceTextContent, prompt }) : prompt, includeAllConnected),
                 );
             } catch (error) {
                 if (!isGenerationCanceled(error)) message.error(error instanceof Error ? error.message : t("canvas.projectPage.generationFailed"));
@@ -2773,7 +2775,17 @@ function InfiniteCanvasPage() {
                 return;
             }
 
-            const context = hasSavedImageMetadata ? null : await hydrateNodeGenerationContext(buildNodeGenerationContext(sourceNode.id, nodesRef.current, connectionsRef.current, sourceNode.metadata?.prompt || node.metadata?.prompt || ""));
+            let context: Awaited<ReturnType<typeof hydrateNodeGenerationContext>> | null = null;
+            if (!hasSavedImageMetadata) {
+                try {
+                    const includeAllConnected = node.type === CanvasNodeType.Video && await shouldIncludeAllVideoReferences(generationConfig);
+                    const retryPrompt = (includeAllConnected ? sourceNode.metadata?.composerContent : "") || sourceNode.metadata?.prompt || node.metadata?.prompt || "";
+                    context = await hydrateNodeGenerationContext(buildNodeGenerationContext(sourceNode.id, nodesRef.current, connectionsRef.current, retryPrompt, includeAllConnected));
+                } catch (error) {
+                    message.error(error instanceof Error ? error.message : t("canvas.projectPage.generationFailed"));
+                    return;
+                }
+            }
             const prompt = (savedImageMetadata?.prompt || context?.prompt || "").trim();
             if (!prompt) {
                 message.warning(t("canvas.projectPage.retryPromptMissing"));
@@ -3184,14 +3196,10 @@ function InfiniteCanvasPage() {
         setCanvasDiagnostics(null);
     }, [canvasDiagnostics, message, setConnections, setNodes, t]);
 
-    // Warn before leaving while the canvas is still saving.
-    const saveStateRef = useRef(saveState);
-    useEffect(() => {
-        saveStateRef.current = saveState;
-    }, [saveState]);
+    // The store guards pending disk writes; this covers a viewport change still waiting to be queued.
     useEffect(() => {
         const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-            if (saveStateRef.current !== "saving") return;
+            if (!viewportSaveTimerRef.current) return;
             event.preventDefault();
             event.returnValue = "";
         };
@@ -3326,7 +3334,6 @@ function InfiniteCanvasPage() {
                     onExportFragment={exportSelectionFragment}
                     onImportFragment={() => fragmentInputRef.current?.click()}
                     onOpenShortcutSettings={() => setShortcutSettingsOpen(true)}
-                    saveState={saveState}
                 />
 
                 <InfiniteCanvas

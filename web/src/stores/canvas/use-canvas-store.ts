@@ -38,8 +38,45 @@ type CanvasStore = {
 const initialViewport: ViewportTransform = { x: 0, y: 0, k: 1 };
 const CANVAS_STORE_KEY = "infinite-canvas:canvas_store";
 type PersistedCanvasState = Pick<CanvasStore, "projects">;
+export const useCanvasSaveStatus = create<{ status: "saved" | "saving" | "failed" }>(() => ({ status: "saved" }));
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let queuedPersistState: PersistedCanvasState | null = null;
+let pendingWrite: { name: string; value: StorageValue<CanvasStore> } | null = null;
+let writing = false;
+
+function warnBeforeUnsavedClose(event: BeforeUnloadEvent) {
+    event.preventDefault();
+    event.returnValue = "";
+}
+
+function setCanvasSaveStatus(status: ReturnType<typeof useCanvasSaveStatus.getState>["status"]) {
+    useCanvasSaveStatus.setState({ status });
+    if (typeof window === "undefined") return;
+    if (status === "saved") window.removeEventListener("beforeunload", warnBeforeUnsavedClose);
+    else window.addEventListener("beforeunload", warnBeforeUnsavedClose);
+}
+
+export async function flushCanvasSave() {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = null;
+    if (writing || !pendingWrite) return;
+    writing = true;
+    const task = pendingWrite;
+    pendingWrite = null;
+    setCanvasSaveStatus("saving");
+    try {
+        await localForageStorage.setItem(task.name, JSON.stringify(task.value));
+        if (!pendingWrite) setCanvasSaveStatus("saved");
+    } catch {
+        if (!pendingWrite) {
+            pendingWrite = task;
+            setCanvasSaveStatus("failed");
+        }
+    } finally {
+        writing = false;
+        if (pendingWrite && !saveTimer && useCanvasSaveStatus.getState().status !== "failed") void flushCanvasSave();
+    }
+}
 
 const canvasStorage: PersistStorage<CanvasStore> = {
     getItem: async (name) => {
@@ -53,11 +90,10 @@ const canvasStorage: PersistStorage<CanvasStore> = {
         const nextState = value.state as PersistedCanvasState;
         if (queuedPersistState && queuedPersistState.projects === nextState.projects) return;
         queuedPersistState = nextState;
+        pendingWrite = { name, value };
+        setCanvasSaveStatus("saving");
         if (saveTimer) clearTimeout(saveTimer);
-        saveTimer = setTimeout(() => {
-            saveTimer = null;
-            void localForageStorage.setItem(name, JSON.stringify(value));
-        }, 400);
+        saveTimer = setTimeout(() => void flushCanvasSave(), 400);
     },
     removeItem: (name) => localForageStorage.removeItem(name),
 };

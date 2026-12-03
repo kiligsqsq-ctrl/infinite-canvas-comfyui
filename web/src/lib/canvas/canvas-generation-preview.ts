@@ -2,6 +2,7 @@ import { buildNodeGenerationContext, buildNodeGenerationInputs, type NodeGenerat
 import type { CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
 import i18n from "@/i18n";
 import { buildImageReferencePromptText, imageReferenceLabel } from "@/lib/image-reference-prompt";
+import { isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import { buildGenerationConfig, getGenerationCount } from "@/lib/canvas/canvas-generation-helpers";
@@ -47,11 +48,14 @@ export async function buildCanvasGenerationPreview({
 }): Promise<CanvasGenerationPreviewData> {
     const sourceNode = nodes.find((node) => node.id === nodeId);
     const generationConfig = buildGenerationConfig(config, sourceNode, mode);
-    const context = buildNodeGenerationContext(nodeId, nodes, connections, prompt);
+    const workflowId = resolveModelWorkflowId(config, generationConfig.model);
+    const preset = workflowId ? await getComfyWorkflowPreset(workflowId) : null;
+    const includeAllConnected = mode === "video" && Boolean(preset && isH3PromptEnhancedWorkflow(preset.workflow));
+    const context = buildNodeGenerationContext(nodeId, nodes, connections, prompt, includeAllConnected);
     const allInputs = buildNodeGenerationInputs(nodeId, nodes, connections);
-    const inputs = selectedInputs(sourceNode, prompt, allInputs);
+    const inputs = includeAllConnected ? allInputs : selectedInputs(sourceNode, prompt, allInputs);
     const ownImage: NodeGenerationInput[] =
-        sourceNode?.type === CanvasNodeType.Image && sourceNode.metadata?.content
+        !includeAllConnected && sourceNode?.type === CanvasNodeType.Image && sourceNode.metadata?.content
             ? [
                   {
                       nodeId: sourceNode.id,
@@ -83,8 +87,6 @@ export async function buildCanvasGenerationPreview({
     const referenceImages = combined.map((input) => input.image).filter((image): image is NonNullable<NodeGenerationInput["image"]> => Boolean(image));
     const finalPrompt = mode === "image" ? buildImageReferencePromptText(context.prompt, referenceImages) : context.prompt;
     const channel = resolveModelChannel(config, generationConfig.model);
-    const workflowId = resolveModelWorkflowId(config, generationConfig.model);
-    const preset = workflowId ? await getComfyWorkflowPreset(workflowId) : null;
     const workflow = preset
         ? {
               name: preset.name,

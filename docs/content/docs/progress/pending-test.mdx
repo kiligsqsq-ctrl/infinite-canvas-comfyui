@@ -5,6 +5,9 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Switch rapidly between canvases and reopen them to confirm that each keeps its own content. Verify that slow or failing local storage is reflected in the saving status and that a failed write can be retried.
+- Verify Exact Sigma image-edit dimensions and its reference preprocessing links, seconds-to-frames mapping for a workflow with num_frames, and MP4 fallback when the mapped node returns only a PNG preview.
+- Dasiwa V5 reference mapping: the full reference preset should show nine image, three video, and three standalone audio slots. Verify that both sampling passes use the same numbered inputs, prompt enhancement uses the connected images, and each video soundtrack remains associated with its own video. Test image-only and mixed inputs, including the third video and third standalone audio, and confirm unused slots never reuse original media.
 - Zero-reference hint: generating with slots but no references should show a clear Chinese message; canvas menu offers shortcut customization with conflict detection; the double-click create menu supports arrow keys + Enter; the workflow dialog shows negative prompt / sampler / model analysis with reset-mapping / clear-slots buttons; canvas cards can be pinned.
 - Long-pressing empty canvas should open the radial menu; the top-bar menu should export/import node fragments; right-clicking two selected images should offer "Compare selected images" with slider / side-by-side modes.
 - Connection kinds: dragging an audio node onto an image node should be blocked with a hint; the canvas top-bar menu should offer text-to-image / image-to-video templates; the workflow import dialog should offer a "Load sample" button.

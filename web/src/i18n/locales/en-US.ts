@@ -216,6 +216,7 @@ export default {
         sortTitle: "Title",
         noMatch: "No matching canvases",
         saving: "Saving…",
+        retrySave: "Save failed. Retry",
         saved: "Saved",
         comfyOnline: "ComfyUI online",
         comfyOffline: "ComfyUI offline",
@@ -560,6 +561,9 @@ export default {
             },
         },
         workflowMapper: {
+            width: "Width input",
+            height: "Height input",
+            h3ManagedReferenceSlots: "Reference slots are matched across both passes and prompt enhancement. Only media connected on the canvas is sent.",
             title: "{{model}} · ComfyUI workflow mapping", untitled: "Untitled workflow",
             noticeTitle: "Import a ComfyUI API-format workflow JSON", noticeDescription: "The workflow stays in this browser and is not uploaded to GitHub or another server. Once saved, it takes priority over the bundled workflow; generation fills media in canvas order and removes unused media-loader nodes.",
             importFile: "Import workflow JSON", replaceFile: "Replace workflow JSON", fileHint: "Export with ComfyUI's Save (API Format). A regular UI workflow JSON cannot be queued directly.", importedFile: "Imported file", fileSummary: "{{file}} · {{count}} nodes",

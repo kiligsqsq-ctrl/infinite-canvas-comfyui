@@ -1,5 +1,7 @@
 import axios from "axios";
 
+import { getH3PromptEnhancedReferences, h3ReferenceKinds, isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
+import { isComfyFrameCountInput } from "@/lib/canvas/comfy-workflow-bindings";
 import { isDesktopRuntime } from "@/lib/desktop-runtime";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import type { AiConfig, ModelCapability } from "@/stores/use-config-store";
@@ -71,6 +73,7 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
     const comfyUrl = normalizeComfyUrl(config.baseUrl);
     const headers = bearerAuthHeaders(config.apiKey);
 
+    const h3Uploads = isH3PromptEnhancedWorkflow(workflow) ? prepareH3ReferenceUploads(workflow, { image: images, video: videos, audio: audios }) : undefined;
     try {
         await axios.get(`${comfyUrl}/system_stats`, { headers, signal });
     } catch (error) {
@@ -81,7 +84,7 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
     // Pre-flight check: a workflow with reference slots but zero connected media would otherwise fail inside ComfyUI
     // with an unreadable error after all slot nodes get removed.
     const referenceSlotCount = (mapping.imageSlots?.length || 0) + (mapping.videoSlots?.length || 0) + (mapping.audioSlots?.length || 0);
-    if (referenceSlotCount > 0 && images.length + videos.length + audios.length === 0) {
+    if (!h3Uploads && referenceSlotCount > 0 && images.length + videos.length + audios.length === 0) {
         throw new Error(`这个工作流包含 ${referenceSlotCount} 个参考素材槽位，但本次生成没有连接任何参考素材。请先把图片/视频/音频连到生成节点上，再重新生成。`);
     }
 
@@ -95,9 +98,16 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
     applyDirectSizeBindings(workflow, mapping, params);
     setBinding(workflow, mapping.seed, Math.floor(Math.random() * Number.MAX_SAFE_INTEGER));
 
-    await applySlots(workflow, mapping.imageSlots || [], images, "image", comfyUrl, headers, signal);
-    await applySlots(workflow, mapping.videoSlots || [], videos, "video", comfyUrl, headers, signal);
-    await applySlots(workflow, mapping.audioSlots || [], audios, "audio", comfyUrl, headers, signal);
+    if (h3Uploads) {
+        await Promise.all(h3Uploads.map(async ({ kind, index, value, loaders }) => {
+            const path = await uploadInput(value, kind, index, comfyUrl, headers, signal);
+            for (const loader of loaders) setBinding(workflow, loader, path);
+        }));
+    } else {
+        await applySlots(workflow, mapping.imageSlots || [], images, "image", comfyUrl, headers, signal);
+        await applySlots(workflow, mapping.videoSlots || [], videos, "video", comfyUrl, headers, signal);
+        await applySlots(workflow, mapping.audioSlots || [], audios, "audio", comfyUrl, headers, signal);
+    }
 
     // Submit with one automatic prune: broken output branches in the user's workflow (disconnected save nodes etc.)
     // make ComfyUI ignore the whole prompt, so drop those branch outputs and retry once.
@@ -126,7 +136,7 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
             throw new Error(`ComfyUI 拒绝了工作流：${errorDetail(error)}`);
         }
     };
-    const promptId = await submitOnce(workflow, true);
+    const promptId = await submitOnce(workflow, !h3Uploads);
     const cancelListener = () => void cancelComfyPrompt(comfyUrl, headers, promptId);
     if (signal?.aborted) cancelListener();
     else signal?.addEventListener("abort", cancelListener, { once: true });
@@ -213,7 +223,7 @@ function applyDurationBinding(workflow: ComfyWorkflow, mapping: ComfyWorkflowMap
     if (!mapping.duration) return;
     const seconds = Math.max(1, Number(params.seconds) || 1);
     // Frame-count inputs need seconds × fps; second-based inputs take the seconds directly.
-    if (/length|frames|num_frames/i.test(mapping.duration.inputName || "")) {
+    if (isComfyFrameCountInput(mapping.duration.inputName)) {
         const fpsBinding = mapping.fps;
         const fpsValue = fpsBinding ? Number(workflow[fpsBinding.nodeId]?.inputs?.[fpsBinding.inputName]) : NaN;
         const fps = Number.isFinite(fpsValue) && fpsValue > 0 ? fpsValue : 16;
@@ -269,6 +279,37 @@ function setRatioBinding(workflow: ComfyWorkflow, binding: ComfyInputBinding | u
 }
 
 type ComfyNodeErrors = Map<string, { class_type?: string; errors: Array<{ message?: string; type?: string }> }>;
+
+function prepareH3ReferenceUploads(workflow: ComfyWorkflow, references: Record<(typeof h3ReferenceKinds)[number], Array<Blob | string | ComfyMediaReference>>) {
+    const { slots, error, workflow: normalizedWorkflow } = getH3PromptEnhancedReferences(workflow);
+    if (error) throw new Error(`MiniMax-H3 提示词强化工作流的参考映射有误：${error}。请在 ComfyUI 中检查参考连线后重新导出 API 工作流。`);
+    if (h3ReferenceKinds.some((kind) => slots[kind].length) && !h3ReferenceKinds.some((kind) => references[kind].length)) {
+        throw new Error("当前 MiniMax-H3 提示词强化工作流需要参考素材。请把要用的素材连到生成节点后再生成。");
+    }
+    Object.assign(workflow, normalizedWorkflow);
+    const unusedLoaders = new Set<string>();
+    const uploads = h3ReferenceKinds.flatMap((kind) => {
+        const values = references[kind];
+        if (values.length > slots[kind].length) {
+            throw new Error(`当前工作流最多支持 ${slots[kind].length} 个${kindLabel(kind)}参考，实际收到 ${values.length} 个`);
+        }
+        for (const slot of slots[kind].slice(values.length)) {
+            for (const binding of slot.inputs) delete workflow[binding.nodeId].inputs[binding.inputName];
+            for (const loader of slot.loaders) unusedLoaders.add(loader.nodeId);
+        }
+        return values.map((value, index) => ({ kind, index, value, loaders: slots[kind][index].loaders }));
+    });
+    for (const [nodeId, node] of Object.entries(workflow)) {
+        if (unusedLoaders.has(nodeId)) continue;
+        for (const [inputName, value] of Object.entries(node.inputs)) {
+            if (Array.isArray(value) && value.length === 2 && typeof value[1] === "number" && unusedLoaders.has(String(value[0]))) {
+                throw new Error(`未使用的参考素材还连接到节点 ${nodeId} 的 ${inputName}。请检查工作流连线，避免沿用旧素材。`);
+            }
+        }
+    }
+    for (const nodeId of unusedLoaders) delete workflow[nodeId];
+    return uploads;
+}
 
 function extractNodeErrors(error: unknown): ComfyNodeErrors | null {
     const data = (error as { response?: { data?: unknown } })?.response?.data;
@@ -443,19 +484,16 @@ function collectOutputFiles(output: unknown): unknown[] {
 }
 
 function findOutputFile(files: unknown[], capability: Exclude<ModelCapability, "text">): ComfyOutputFile | null {
-    // gif/webp animated outputs are video-ish (VHS); still images are png/jpeg/webp stills.
-    const imagePattern = /\.(png|jpe?g|bmp)(\?.*)?$/i;
-    const pattern = capability === "image" ? imagePattern : capability === "audio" ? /\.(mp3|wav|flac|ogg|m4a|aac)(\?.*)?$/i : /\.(mp4|mov|webm|mkv|gif|webp)(\?.*)?$/i;
     const candidates = files.filter((file): file is ComfyOutputFile => Boolean(file && typeof file === "object" && "filename" in file && typeof (file as ComfyOutputFile).filename === "string"));
-    const matched = candidates.find((file) => pattern.test(file.filename));
-    if (matched) return matched;
-    // Never fall back to an image preview for video/audio results; accept other non-image files (VHS animated formats).
-    if (capability !== "image" && candidates.length) {
-        const nonImage = candidates.filter((file) => !imagePattern.test(file.filename));
-        if (nonImage.length) return nonImage[0];
-        throw new Error(`输出节点返回的文件不是${capabilityLabel(capability)}格式：${candidates.map((file) => file.filename).slice(0, 3).join("、")}`);
+    if (capability === "image") {
+        return candidates.find((file) => /\.(png|jpe?g|bmp|webp|gif|avif|tiff?)(\?.*)?$/i.test(file.filename)) ?? candidates[0] ?? null;
     }
-    return candidates[0] || null;
+    const pattern = capability === "audio"
+        ? /\.(mp3|wav|flac|ogg|opus|m4a|aac|aiff?|wma)(\?.*)?$/i
+        : /\.(mp4|mov|webm|mkv|m4v|avi|mpg|mpeg|gif)(\?.*)?$/i;
+    return candidates.find((file) => pattern.test(file.filename))
+        ?? candidates.find((file) => typeof file.format === "string" && file.format.toLowerCase().startsWith(`${capability}/`))
+        ?? null;
 }
 
 function historyError(messages: unknown[] | undefined) {

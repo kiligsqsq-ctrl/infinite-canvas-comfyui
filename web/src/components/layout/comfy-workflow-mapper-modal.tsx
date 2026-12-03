@@ -3,6 +3,8 @@ import { FileUp, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { getH3PromptEnhancedSlotMapping, isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
+import { findComfyFrameCountBinding, findComfyFrameRateBinding, findH3ImageSizeBindings } from "@/lib/canvas/comfy-workflow-bindings";
 import { checkComfyWorkflowCompatibility, type ComfyWorkflowCompatibility } from "@/services/api/comfy-workflow";
 import { getComfyWorkflowPreset, parseComfyWorkflow, saveComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping } from "@/types/comfy-workflow";
@@ -83,21 +85,25 @@ export function ComfyWorkflowMapperModal({
         [t("config.workflowMapper.duration"), mapping.duration],
         [t("config.workflowMapper.ratio"), mapping.ratio],
         [t("config.workflowMapper.resolution"), mapping.resolution],
+        [t("config.workflowMapper.width"), mapping.width],
+        [t("config.workflowMapper.height"), mapping.height],
         [t("config.workflowMapper.seed"), mapping.seed],
         [t("config.workflowMapper.outputNode"), mapping.outputNodeId ? { nodeId: mapping.outputNodeId, inputName: "" } : undefined],
     ];
     const miniMaxH3 = Boolean(workflow && isMiniMaxH3Workflow(workflow));
+    const managedReferenceSlots = Boolean(workflow && isH3PromptEnhancedWorkflow(workflow));
     const mappedFields = [mapping.prompt && t("config.workflowMapper.prompt"), mapping.duration && t("config.workflowMapper.duration"), mapping.ratio && t("config.workflowMapper.ratio"), mapping.resolution && t("config.workflowMapper.resolution"), mapping.seed && t("config.workflowMapper.seed"), mapping.outputNodeId && t("config.workflowMapper.outputNode")].filter(Boolean) as string[];
     const videoCapability = detectedCapability === "video";
     const mediaCapability = detectedCapability !== "audio";
-    const missingFields = [!mapping.prompt && t("config.workflowMapper.prompt"), videoCapability && !mapping.duration && t("config.workflowMapper.duration"), videoCapability && !mapping.ratio && t("config.workflowMapper.ratio"), mediaCapability && !mapping.resolution && t("config.workflowMapper.resolution"), !mapping.outputNodeId && t("config.workflowMapper.outputNode")].filter(Boolean) as string[];
+    const hasDirectSize = Boolean(mapping.width && mapping.height);
+    const missingFields = [!mapping.prompt && t("config.workflowMapper.prompt"), videoCapability && !mapping.duration && t("config.workflowMapper.duration"), videoCapability && !mapping.ratio && !hasDirectSize && t("config.workflowMapper.ratio"), mediaCapability && !mapping.resolution && !hasDirectSize && t("config.workflowMapper.resolution"), !mapping.outputNodeId && t("config.workflowMapper.outputNode")].filter(Boolean) as string[];
     const missingRequiredFields = [!mapping.prompt && t("config.workflowMapper.prompt"), !mapping.outputNodeId && t("config.workflowMapper.outputNode")].filter(Boolean) as string[];
     // Six-item import checklist (structure borrowed from T8-penguin-canvas `buildComfyWorkflowImportChecklist`).
     const importChecklist = workflow
         ? [
               { id: "api-format", level: "ok" as const, label: "API 格式工作流", detail: `${Object.keys(workflow).length} 个节点` },
               { id: "prompt", level: mapping.prompt ? ("ok" as const) : ("warn" as const), label: "提示词输入", detail: mapping.prompt ? "已映射" : "未映射" },
-              { id: "size", level: mapping.ratio || mapping.resolution ? ("ok" as const) : ("info" as const), label: "尺寸 / 分辨率输入", detail: mapping.ratio || mapping.resolution ? "已映射" : "未映射" },
+              { id: "size", level: mapping.ratio || mapping.resolution || hasDirectSize ? ("ok" as const) : ("info" as const), label: "尺寸 / 分辨率输入", detail: mapping.ratio || mapping.resolution || hasDirectSize ? "已映射" : "未映射" },
               { id: "model", level: "info" as const, label: "模型加载器", detail: "由工作流内的加载器决定" },
               { id: "output", level: mapping.outputNodeId ? ("ok" as const) : ("warn" as const), label: "结果输出节点", detail: mapping.outputNodeId ? "已选择" : "未选择" },
           ]
@@ -358,11 +364,15 @@ export function ComfyWorkflowMapperModal({
                                                     <BindingField label={t("config.workflowMapper.resolution")} value={mapping.resolution} options={bindingOptions} onChange={(resolution) => setMapping((current) => ({ ...current, resolution }))} />
                                                     <BindingField label={t("config.workflowMapper.seed")} value={mapping.seed} options={bindingOptions} onChange={(seed) => setMapping((current) => ({ ...current, seed }))} />
                                                 </div>
-                                                <div className="grid gap-4 md:grid-cols-3">
-                                                    <SlotEditor title={t("config.workflowMapper.imageSlots")} values={mapping.imageSlots} options={bindingOptions} onChange={(imageSlots) => setMapping((current) => ({ ...current, imageSlots }))} />
-                                                    <SlotEditor title={t("config.workflowMapper.videoSlots")} values={mapping.videoSlots} options={bindingOptions} onChange={(videoSlots) => setMapping((current) => ({ ...current, videoSlots }))} />
-                                                    <SlotEditor title={t("config.workflowMapper.audioSlots")} values={mapping.audioSlots} options={bindingOptions} onChange={(audioSlots) => setMapping((current) => ({ ...current, audioSlots }))} />
-                                                </div>
+                                                {managedReferenceSlots ? (
+                                                    <p>{t("config.workflowMapper.h3ManagedReferenceSlots")}</p>
+                                                ) : (
+                                                    <div className="grid gap-4 md:grid-cols-3">
+                                                        <SlotEditor title={t("config.workflowMapper.imageSlots")} values={mapping.imageSlots} options={bindingOptions} onChange={(imageSlots) => setMapping((current) => ({ ...current, imageSlots }))} />
+                                                        <SlotEditor title={t("config.workflowMapper.videoSlots")} values={mapping.videoSlots} options={bindingOptions} onChange={(videoSlots) => setMapping((current) => ({ ...current, videoSlots }))} />
+                                                        <SlotEditor title={t("config.workflowMapper.audioSlots")} values={mapping.audioSlots} options={bindingOptions} onChange={(audioSlots) => setMapping((current) => ({ ...current, audioSlots }))} />
+                                                    </div>
+                                                )}
                                                 <label className="block">
                                                     <span className="mb-1 block text-sm font-medium">{t("config.workflowMapper.outputNode")} *</span>
                                                     <Select className="w-full" showSearch optionFilterProp="label" value={mapping.outputNodeId || undefined} options={nodeOptions} placeholder={t("config.workflowMapper.selectNode")} onChange={(outputNodeId) => setMapping((current) => ({ ...current, outputNodeId }))} />
@@ -371,9 +381,11 @@ export function ComfyWorkflowMapperModal({
                                                     <Button size="small" onClick={() => { if (workflow) setMapping(guessMapping(workflow, capability)); }}>
                                                         重置为自动映射
                                                     </Button>
-                                                    <Button size="small" onClick={() => setMapping((current) => ({ ...current, imageSlots: [], videoSlots: [], audioSlots: [] }))}>
-                                                        清除参考槽位
-                                                    </Button>
+                                                    {!managedReferenceSlots && (
+                                                        <Button size="small" onClick={() => setMapping((current) => ({ ...current, imageSlots: [], videoSlots: [], audioSlots: [] }))}>
+                                                            清除参考槽位
+                                                        </Button>
+                                                    )}
                                                 </div>
                                             </div>
                                         ),
@@ -496,19 +508,20 @@ function guessMapping(workflow: ComfyWorkflow, capability: WorkflowCapability): 
     const sizeNodePattern = /latent|empty|video|hunyuan|sd3|sdxl/i;
     const findSizeInput = (name: "width" | "height") =>
         bindings.find((item) => new RegExp(`^${name}$`, "i").test(item.inputName) && typeof item.node.inputs[item.inputName] === "number" && !isUpscaleNode(item.node) && sizeNodePattern.test(item.node.class_type || ""));
-    const findFpsInput = () => bindings.find((item) => /^(fps|frame_rate)$/i.test(item.inputName) && typeof item.node.inputs[item.inputName] === "number");
+    const h3ImageSize = capability === "image" ? findH3ImageSizeBindings(workflow) : undefined;
     return {
         prompt: h3Prompt || clean(find(/(^|[_\s])(prompt|text|positive)($|[_\s])/i)),
-        duration: h3Duration || clean(find(/(^|[_\s])(duration|seconds|length)($|[_\s])/i)),
+        duration: h3Duration || (capability === "video" ? findComfyFrameCountBinding(workflow) : undefined) || clean(find(/(^|[_\s])(duration|seconds|length)($|[_\s])/i)),
         ratio: ratioBinding,
         resolution: resolutionBinding,
         seed: clean(find(/seed/i)),
-        width: clean(findSizeInput("width")),
-        height: clean(findSizeInput("height")),
-        fps: clean(findFpsInput()),
+        width: h3ImageSize?.width || clean(findSizeInput("width")),
+        height: h3ImageSize?.height || clean(findSizeInput("height")),
+        fps: findComfyFrameRateBinding(workflow),
         imageSlots: h3ImageSlots.length ? h3ImageSlots : slots("image"),
         videoSlots: h3VideoSlots.length ? h3VideoSlots : slots("video"),
         audioSlots: h3AudioSlots.length ? h3AudioSlots : slots("audio"),
+        ...getH3PromptEnhancedSlotMapping(workflow),
         outputNodeId: output?.[0] || (capability === "image" ? workflowNodeIds[workflowNodeIds.length - 1] || "" : ""),
     };
 }

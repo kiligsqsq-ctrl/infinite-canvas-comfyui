@@ -8,7 +8,7 @@ import { UserStatusActions } from "@/components/layout/user-status-actions";
 import { CanvasGenerationTaskCenter } from "@/components/canvas/canvas-generation-task-center";
 import { testChannelConnection } from "@/services/api/channel";
 import { canvasThemes } from "@/lib/canvas-theme";
-import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { flushCanvasSave, useCanvasSaveStatus, useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useConfigStore } from "@/stores/use-config-store";
 import { useCanvasSidePanelStore } from "@/stores/use-canvas-side-panel-store";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -44,7 +44,6 @@ export function CanvasTopBar({
     onRetryTask,
     missingMediaCount,
     onOpenMissingMedia,
-    saveState = "saved",
 }: {
     title: string;
     titleDraft: string;
@@ -76,13 +75,13 @@ export function CanvasTopBar({
     onExportFragment?: () => void;
     onImportFragment?: () => void;
     onOpenShortcutSettings?: () => void;
-    saveState?: "saving" | "saved";
 }) {
     const colorTheme = useThemeStore((state) => state.theme);
     const { t } = useTranslation();
     const theme = canvasThemes[colorTheme];
     const navigate = useNavigate();
     const projects = useCanvasStore((state) => state.projects);
+    const saveState = useCanvasSaveStatus((state) => state.status);
     const otherProjects = projects.filter((project) => project.id !== projectId);
     const channels = useConfigStore((state) => state.config.channels);
     const comfyChannel = channels.find((channel) => channel.serviceType === "comfyui");
@@ -257,9 +256,13 @@ export function CanvasTopBar({
                 </div>
 
                 <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5">
-                    <span className="hidden text-xs sm:inline" style={{ color: theme.node.muted }}>
-                        {saveState === "saving" ? t("canvas.saving") : t("canvas.saved")}
-                    </span>
+                    {saveState === "failed" ? (
+                        <button type="button" className="text-xs underline" onClick={() => void flushCanvasSave()}>{t("canvas.retrySave")}</button>
+                    ) : (
+                        <span className="hidden text-xs sm:inline" style={{ color: theme.node.muted }}>
+                            {saveState === "saving" ? t("canvas.saving") : t("canvas.saved")}
+                        </span>
+                    )}
                     <CanvasGenerationTaskCenter projectId={projectId} onCancel={onCancelTask} onFocus={onFocusTask} onRetry={onRetryTask} />
                     {missingMediaCount ? (
                         <Tooltip title={t("canvas.missingMedia.title")}>

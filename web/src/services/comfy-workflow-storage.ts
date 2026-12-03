@@ -1,18 +1,37 @@
 import localforage from "localforage";
 import { nanoid } from "nanoid";
 
+import { getH3PromptEnhancedSlotMapping } from "@/lib/canvas/comfy-h3-references";
+import { findComfyFrameCountBinding, findComfyFrameRateBinding, findH3ImageSizeBindings } from "@/lib/canvas/comfy-workflow-bindings";
 import type { ComfyWorkflow, ComfyWorkflowPreset } from "@/types/comfy-workflow";
 
 const store = localforage.createInstance({ name: "infinite-canvas", storeName: "comfy_workflows" });
 
 export async function saveComfyWorkflowPreset(input: Omit<ComfyWorkflowPreset, "id" | "updatedAt"> & { id?: string }) {
-    const preset: ComfyWorkflowPreset = { ...input, id: input.id || `workflow:${nanoid()}`, updatedAt: new Date().toISOString() };
+    const preset = withWorkflowBindings({ ...input, id: input.id || `workflow:${nanoid()}`, updatedAt: new Date().toISOString() });
     await store.setItem(preset.id, preset);
     return preset;
 }
 
 export async function getComfyWorkflowPreset(id: string) {
-    return store.getItem<ComfyWorkflowPreset>(id);
+    const preset = await store.getItem<ComfyWorkflowPreset>(id);
+    return preset && withWorkflowBindings(preset);
+}
+
+function withWorkflowBindings(preset: ComfyWorkflowPreset): ComfyWorkflowPreset {
+    const mapping = { ...preset.mapping };
+    const slots = getH3PromptEnhancedSlotMapping(preset.workflow);
+    if (slots) Object.assign(mapping, slots);
+    if (preset.capability === "image" && (!mapping.width || !mapping.height)) {
+        const size = findH3ImageSizeBindings(preset.workflow);
+        mapping.width ??= size?.width;
+        mapping.height ??= size?.height;
+    }
+    if (preset.capability === "video" && !mapping.duration) {
+        mapping.duration = findComfyFrameCountBinding(preset.workflow);
+        if (mapping.duration) mapping.fps ??= findComfyFrameRateBinding(preset.workflow);
+    }
+    return { ...preset, mapping };
 }
 
 export async function deleteComfyWorkflowPreset(id: string) {

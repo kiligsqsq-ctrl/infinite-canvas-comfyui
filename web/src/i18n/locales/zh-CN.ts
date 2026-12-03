@@ -216,6 +216,7 @@ export default {
         sortTitle: "名称排序",
         noMatch: "没有匹配的画布",
         saving: "保存中…",
+        retrySave: "保存失败，点击重试",
         saved: "已保存",
         comfyOnline: "ComfyUI 在线",
         comfyOffline: "ComfyUI 离线",
@@ -560,6 +561,9 @@ export default {
             },
         },
         workflowMapper: {
+            width: "宽度输入",
+            height: "高度输入",
+            h3ManagedReferenceSlots: "按工作流连线自动匹配双采和提示词强化的参考槽位。生成时只传入画布连接的素材。",
             title: "{{model}} · ComfyUI 工作流映射", untitled: "未命名工作流",
             noticeTitle: "请导入 ComfyUI 的 API 格式工作流 JSON", noticeDescription: "工作流只保存在当前浏览器本地，不会上传到 GitHub 或其他服务器。保存后会优先使用你上传的工作流；生成时按画布连线顺序填入素材，并删除本次没有使用的素材加载节点。",
             importFile: "导入工作流 JSON", replaceFile: "更换工作流 JSON", fileHint: "在 ComfyUI 中使用“保存（API 格式）”导出的 JSON。普通界面工作流 JSON 不能直接调用。", importedFile: "已导入文件", fileSummary: "{{file}} · {{count}} 个节点",

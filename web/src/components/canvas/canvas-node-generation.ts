@@ -1,11 +1,14 @@
 import type { AiTextMessage } from "@/services/api/image";
+import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import i18n from "@/i18n";
+import { isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
 import { getGenerationResourceNodes } from "@/lib/canvas/canvas-resource-references";
+import { resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
 
 export type NodeGenerationContext = {
     prompt: string;
@@ -28,11 +31,26 @@ export type NodeGenerationInput = {
     audio?: ReferenceAudio;
 };
 
-export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string): NodeGenerationContext {
+export async function shouldIncludeAllVideoReferences(config: AiConfig) {
+    const workflowId = resolveModelWorkflowId(config, config.model);
+    const preset = workflowId ? await getComfyWorkflowPreset(workflowId) : null;
+    return Boolean(preset && isH3PromptEnhancedWorkflow(preset.workflow));
+}
+
+export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string, includeAllConnected = false): NodeGenerationContext {
     const inputs = buildNodeGenerationInputs(nodeId, nodes, connections);
     const sourceNode = nodes.find((node) => node.id === nodeId);
-    if (sourceNode?.type === CanvasNodeType.Config && Boolean(sourceNode.metadata?.composerContent?.trim())) {
+    if (!includeAllConnected && sourceNode?.type === CanvasNodeType.Config && Boolean(sourceNode.metadata?.composerContent?.trim())) {
         return buildComposerGenerationContext(inputs, prompt);
+    }
+    if (includeAllConnected && prompt.includes("@[node:")) {
+        const counts = { image: 0, video: 0, audio: 0, text: 0 };
+        const labels = new Map(inputs.map((input) => [input.nodeId, generationLabel(input.type, counts[input.type]++)]));
+        prompt = prompt.replace(/@\[node:([^\]]+)\]/g, (_mention, id: string) => {
+            const label = labels.get(id);
+            if (!label) throw new Error(i18n.t("canvas.referenceResourceMissing", { title: id }));
+            return label;
+        });
     }
 
     const upstreamText = inputs
