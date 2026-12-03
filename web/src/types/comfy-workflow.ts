@@ -17,6 +17,11 @@ export type ComfyWorkflowMapping = {
     ratio?: ComfyInputBinding;
     resolution?: ComfyInputBinding;
     seed?: ComfyInputBinding;
+    /** Direct width/height inputs (EmptyLatentImage, EmptyHunyuanLatentVideo, ImageToVideo, ...). */
+    width?: ComfyInputBinding;
+    height?: ComfyInputBinding;
+    /** Frame-rate input used to convert seconds into frame counts (length/num_frames inputs). */
+    fps?: ComfyInputBinding;
     imageSlots: ComfyInputBinding[];
     videoSlots: ComfyInputBinding[];
     audioSlots: ComfyInputBinding[];

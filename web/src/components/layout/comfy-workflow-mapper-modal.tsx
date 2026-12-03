@@ -1,4 +1,4 @@
-import { Alert, App, Button, Collapse, Empty, Input, Modal, Select, Spin } from "antd";
+﻿import { Alert, App, Button, Collapse, Empty, Input, Modal, Select, Spin } from "antd";
 import { FileUp, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -480,7 +480,7 @@ function guessMapping(workflow: ComfyWorkflow, capability: WorkflowCapability): 
     const ratioBinding = clean(find(/aspect[_\s-]*ratio|(^|[_\s])ratio($|[_\s])/i));
     // Resolution must match a real resolution selector input, never an upscale/resize node's target.
     // (H3 two-pass workflows contain a latent upscale node with a `target_megapixels` input that used to win.)
-    const isUpscaleNode = (node: ComfyWorkflow[string]) => /upscale|resize|latent|enlarge|super[\s-]*resolution/i.test(`${node.class_type || ""} ${node._meta?.title || ""}`);
+    const isUpscaleNode = (node: ComfyWorkflow[string]) => /upscale|resize|enlarge|super[\s-]*resolution/i.test(`${node.class_type || ""} ${node._meta?.title || ""}`);
     const findResolutionInput = () => {
         const exact = bindings.find((item) => /^megapixels?$/i.test(item.inputName) && !isUpscaleNode(item.node));
         if (exact) return exact;
@@ -492,12 +492,20 @@ function guessMapping(workflow: ComfyWorkflow, capability: WorkflowCapability): 
     if (resolutionBinding && ratioBinding && resolutionBinding.nodeId === ratioBinding.nodeId && resolutionBinding.inputName === ratioBinding.inputName) {
         resolutionBinding = clean(findResolutionInput());
     }
+    // Direct width/height inputs used by standard Flux/SDXL/Wan/ImageToVideo workflows (no resolution-selector node).
+    const sizeNodePattern = /latent|empty|video|hunyuan|sd3|sdxl/i;
+    const findSizeInput = (name: "width" | "height") =>
+        bindings.find((item) => new RegExp(`^${name}$`, "i").test(item.inputName) && typeof item.node.inputs[item.inputName] === "number" && !isUpscaleNode(item.node) && sizeNodePattern.test(item.node.class_type || ""));
+    const findFpsInput = () => bindings.find((item) => /^(fps|frame_rate)$/i.test(item.inputName) && typeof item.node.inputs[item.inputName] === "number");
     return {
         prompt: h3Prompt || clean(find(/(^|[_\s])(prompt|text|positive)($|[_\s])/i)),
         duration: h3Duration || clean(find(/(^|[_\s])(duration|seconds|length)($|[_\s])/i)),
         ratio: ratioBinding,
         resolution: resolutionBinding,
         seed: clean(find(/seed/i)),
+        width: clean(findSizeInput("width")),
+        height: clean(findSizeInput("height")),
+        fps: clean(findFpsInput()),
         imageSlots: h3ImageSlots.length ? h3ImageSlots : slots("image"),
         videoSlots: h3VideoSlots.length ? h3VideoSlots : slots("video"),
         audioSlots: h3AudioSlots.length ? h3AudioSlots : slots("audio"),

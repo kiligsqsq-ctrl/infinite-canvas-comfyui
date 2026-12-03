@@ -2,6 +2,10 @@
 
 ## Unreleased
 
++ [新增] 普通 ComfyUI 工作流的尺寸映射：自动识别 EmptyLatentImage / EmptyHunyuanLatentVideo / ImageToVideo 等节点的 width/height（此前只支持 ResolutionSelector 结构），FLUX / SDXL / Wan 等文生图和文生视频工作流现在选比例、分辨率会真正生效。
++ [新增] 帧数时长换算：当时长映射到 length / num_frames 输入时按 fps（如 VHS 的 frame_rate 24）把秒数换算成帧数；秒输入仍直接写秒。
++ [修复] 放大节点的判定不再把 EmptyLatentImage 误当 upscale 节点，普通工作流的尺寸输入现在能识别。
+
 + [修复] 连线剪刀点不动（画布 SVG 根节点禁用了指针事件，剪刀没有单独开启 pointer-events）：现在剪刀可以正常点击剪断连线。
 
 + [新增] 连线剪刀：鼠标悬停在连线上会显示剪刀按钮，点一下即可剪断连错的连线（悬停时连线也会高亮）。

@@ -3,7 +3,7 @@ import axios from "axios";
 import { isDesktopRuntime } from "@/lib/desktop-runtime";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import type { AiConfig, ModelCapability } from "@/stores/use-config-store";
-import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowPreset } from "@/types/comfy-workflow";
+import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping, ComfyWorkflowPreset } from "@/types/comfy-workflow";
 import { bearerAuthHeaders } from "./auth-headers";
 
 export type ComfyWorkflowCompatibility = {
@@ -86,12 +86,13 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
     }
 
     setBinding(workflow, mapping.prompt, prompt);
-    setBinding(workflow, mapping.duration, Math.max(1, Number(params.seconds) || 1));
+    applyDurationBinding(workflow, mapping, params);
     // Write the resolution first: custom width/height handling may remove the resolution node afterwards.
     const resolution = Number.parseFloat(String(params.resolution || ""));
     setBinding(workflow, mapping.resolution, Number.isFinite(resolution) ? resolution : params.resolution);
     const requestedSize = String(params.ratio || params.size || "1:1");
     if (!applyCustomDimensions(workflow, mapping.ratio, requestedSize)) setRatioBinding(workflow, mapping.ratio, requestedSize);
+    applyDirectSizeBindings(workflow, mapping, params);
     setBinding(workflow, mapping.seed, Math.floor(Math.random() * Number.MAX_SAFE_INTEGER));
 
     await applySlots(workflow, mapping.imageSlots || [], images, "image", comfyUrl, headers, signal);
@@ -206,6 +207,45 @@ function applyCustomDimensions(workflow: ComfyWorkflow, binding: ComfyInputBindi
     }
     if (replaced) delete workflow[sourceNodeId];
     return replaced;
+}
+
+function applyDurationBinding(workflow: ComfyWorkflow, mapping: ComfyWorkflowMapping, params: Record<string, unknown>) {
+    if (!mapping.duration) return;
+    const seconds = Math.max(1, Number(params.seconds) || 1);
+    // Frame-count inputs need seconds × fps; second-based inputs take the seconds directly.
+    if (/length|frames|num_frames/i.test(mapping.duration.inputName || "")) {
+        const fpsBinding = mapping.fps;
+        const fpsValue = fpsBinding ? Number(workflow[fpsBinding.nodeId]?.inputs?.[fpsBinding.inputName]) : NaN;
+        const fps = Number.isFinite(fpsValue) && fpsValue > 0 ? fpsValue : 16;
+        setBinding(workflow, mapping.duration, Math.max(1, Math.round(seconds * fps)));
+        return;
+    }
+    setBinding(workflow, mapping.duration, seconds);
+}
+
+function directSizeFromParams(params: Record<string, unknown>) {
+    const requested = String(params.ratio || params.size || "");
+    const megapixels = Number.parseFloat(String(params.resolution || ""));
+    const custom = requested.match(/^(\d+)x(\d+)$/i);
+    if (custom) return { width: Number(custom[1]), height: Number(custom[2]) };
+    const ratio = requested.match(/^(\d+):(\d+)$/);
+    if (!ratio) return null;
+    const rw = Number(ratio[1]);
+    const rh = Number(ratio[2]);
+    if (!rw || !rh) return null;
+    const pixels = Number.isFinite(megapixels) && megapixels > 0 ? megapixels * 1_000_000 : 1_000_000;
+    return {
+        width: Math.ceil(Math.sqrt(pixels * (rw / rh)) / 32) * 32,
+        height: Math.ceil(Math.sqrt(pixels / (rw / rh)) / 32) * 32,
+    };
+}
+
+function applyDirectSizeBindings(workflow: ComfyWorkflow, mapping: ComfyWorkflowMapping, params: Record<string, unknown>) {
+    if (!mapping.width && !mapping.height) return;
+    const size = directSizeFromParams(params);
+    if (!size) return;
+    setBinding(workflow, mapping.width, size.width);
+    setBinding(workflow, mapping.height, size.height);
 }
 
 function setRatioBinding(workflow: ComfyWorkflow, binding: ComfyInputBinding | undefined, value: string) {
