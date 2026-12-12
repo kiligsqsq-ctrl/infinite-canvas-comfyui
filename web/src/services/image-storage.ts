@@ -18,6 +18,12 @@ const imageLogStore = localforage.createInstance({ name: "infinite-canvas", stor
 const videoLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: "video_generation_logs" });
 const objectUrls = new Map<string, string>();
 
+export async function readImageStorageUsage() {
+    const usage = { files: 0, bytes: 0 };
+    await store.iterate<Blob, void>((blob, key) => { if (!key.startsWith("trash:")) { usage.files++; usage.bytes += blob.size; } });
+    return usage;
+}
+
 export async function uploadImage(input: string | Blob): Promise<UploadedImage> {
     const blob = typeof input === "string" ? await (await fetch(input)).blob() : input;
     const storageKey = `image:${nanoid()}`;
@@ -34,7 +40,7 @@ export async function resolveImageUrl(storageKey?: string, fallback = "") {
     if (cached) return cached;
     let blob: Blob | null;
     try {
-        blob = await store.getItem<Blob>(storageKey);
+        blob = await getImageBlob(storageKey);
     } catch {
         return fallback;
     }
@@ -45,7 +51,7 @@ export async function resolveImageUrl(storageKey?: string, fallback = "") {
 }
 
 export async function getImageBlob(storageKey: string) {
-    return store.getItem<Blob>(storageKey);
+    return await store.getItem<Blob>(storageKey) ?? await store.getItem<Blob>("trash:" + storageKey);
 }
 
 export async function setImageBlob(storageKey: string, blob: Blob) {

@@ -52,13 +52,13 @@ export function CanvasGenerationTaskCenter({
                                         </div>
                                     </div>
                                     <div className="flex shrink-0 gap-1">
-                                        <Tooltip title={t("canvas.taskCenter.focus")}><Button type="text" size="small" icon={<Focus className="size-4" />} onClick={() => (onFocus(task.runningNodeId), setOpen(false))} /></Tooltip>
+                                        <Tooltip title={t("canvas.taskCenter.focus")}><Button type="text" size="small" icon={<Focus className="size-4" />} onClick={() => (onFocus(task.resultNodeId || task.runningNodeId), setOpen(false))} /></Tooltip>
                                         {task.status === "queued" || task.status === "running" ? (
                                             <Tooltip title={t("canvas.taskCenter.cancel")}><Button type="text" danger size="small" icon={<CircleStop className="size-4" />} onClick={() => onCancel(task.runningNodeId)} /></Tooltip>
                                         ) : (
                                             <>
                                                 {task.status === "failed" && onRetry ? (
-                                                    <Tooltip title={t("canvas.taskCenter.retry")}><Button type="text" size="small" icon={<RefreshCw className="size-4" />} onClick={() => onRetry(task.originNodeId)} /></Tooltip>
+                                                    <Tooltip title={t("canvas.taskCenter.retry")}><Button type="text" size="small" icon={<RefreshCw className="size-4" />} onClick={() => onRetry(task.resultNodeId || task.originNodeId)} /></Tooltip>
                                                 ) : null}
                                                 <Tooltip title={t("common.delete")}><Button type="text" size="small" icon={<Trash2 className="size-4" />} onClick={() => removeTask(task.id)} /></Tooltip>
                                             </>
@@ -75,7 +75,7 @@ export function CanvasGenerationTaskCenter({
 }
 
 function isFinished(task: GenerationTask) {
-    return task.status === "completed" || task.status === "failed" || task.status === "canceled";
+    return task.status !== "queued" && task.status !== "running";
 }
 
 function TaskIcon({ task }: { task: GenerationTask }) {

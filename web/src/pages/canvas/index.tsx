@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { App, Button, Input, Select } from "antd";
 import { Download, FileUp, Plus, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { nanoid } from "nanoid";
 
 import { readZip } from "@/lib/zip";
 import { setMediaBlob } from "@/services/file-storage";
@@ -10,7 +11,11 @@ import { setImageBlob } from "@/services/image-storage";
 import { CanvasDeleteProjectsDialog } from "@/components/canvas/canvas-delete-projects-dialog";
 import { CanvasProjectCard } from "@/components/canvas/canvas-project-card";
 import type { CanvasExportFile } from "@/types/canvas-export";
-import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { useCanvasStore, useCanvasSaveStatus } from "@/stores/canvas/use-canvas-store";
+import { CanvasRefreshShell } from "@/components/canvas/canvas-refresh-shell";
+import { CanvasProjectHistory } from "@/components/canvas/canvas-project-history";
+import { CanvasStorageUsage } from "@/components/canvas/canvas-storage-usage";
+import { CanvasAllTasks } from "@/components/canvas/canvas-all-tasks";
 import { useCanvasUiStore } from "@/stores/canvas/use-canvas-ui-store";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 
@@ -24,6 +29,7 @@ export default function CanvasPage() {
     const inputRef = useRef<HTMLInputElement>(null);
     const autoOpenRef = useRef(false);
     const hydrated = useCanvasStore((state) => state.hydrated);
+    const loadError = useCanvasSaveStatus((state) => state.loadError);
     const projects = useCanvasStore((state) => state.projects);
     const createProject = useCanvasStore((state) => state.createProject);
     const importProject = useCanvasStore((state) => state.importProject);
@@ -44,17 +50,30 @@ export default function CanvasPage() {
             const projectFile = zip.get("projects.json");
             if (!projectFile) throw new Error("missing projects.json");
             const data = JSON.parse(await projectFile.text()) as CanvasExportFile;
-            await Promise.all(
-                data.projects.flatMap((project) =>
-                    project.files.map(async (item) => {
-                        const blob = zip.get(item.path);
-                        if (!blob) return;
-                        const typedBlob = blob.type ? blob : blob.slice(0, blob.size, item.mimeType);
-                        await (item.storageKey.startsWith("image:") ? setImageBlob(item.storageKey, typedBlob) : setMediaBlob(item.storageKey, typedBlob));
-                    }),
-                ),
-            );
-            data.projects.forEach((item) => importProject(item.project));
+            const restored = await Promise.all(data.projects.map(async ({ project, files }) => {
+                const keys = new Map<string, string>();
+                const remapKey = (old: string) => {
+                    const key = keys.get(old) ?? `${old.split(":")[0]}:${nanoid()}`;
+                    keys.set(old, key);
+                    return key;
+                };
+                const walk = (value: unknown, field = ""): unknown => {
+                    if (typeof value === "string" && (field === "storageKey" || field === "references") && /^(image|video|audio|file):.+/.test(value)) return remapKey(value);
+                    if (Array.isArray(value)) return value.map((item) => walk(item, field));
+                    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, walk(item, key)]));
+                    return value;
+                };
+                const imported = walk(project) as typeof project;
+                for (const item of files) {
+                    const blob = zip.get(item.path);
+                    if (!blob || !/^(image|video|audio|file):.+/.test(item.storageKey) || blob.size !== item.bytes) throw new Error("Invalid file declared by project backup");
+                    const key = remapKey(item.storageKey);
+                    const typedBlob = blob.type ? blob : blob.slice(0, blob.size, item.mimeType);
+                    await (key.startsWith("image:") ? setImageBlob(key, typedBlob) : setMediaBlob(key, typedBlob));
+                }
+                return imported;
+            }));
+            restored.forEach(importProject);
             message.success(t("canvas.imported", { count: data.projects.length }));
         } catch {
             message.error(t("canvas.importFailed"));
@@ -83,6 +102,7 @@ export default function CanvasPage() {
         }
     }, [keyword, projects, sortMode]);
 
+    if (loadError) return <CanvasRefreshShell />;
     if (hydrated && (mode === "new" || mode === "recent")) return <main className="flex h-full items-center justify-center bg-background text-sm text-stone-500">{t("canvas.opening")}</main>;
 
     return (
@@ -117,6 +137,9 @@ export default function CanvasPage() {
                         </Button>
                     </div>
                 </header>
+                {hydrated ? <CanvasProjectHistory projects={projects} restore={(project) => enterProject(importProject({ ...project, title: t("canvas.restoredVersionTitle", { title: project.title }) }))} /> : null}
+                {hydrated ? <CanvasStorageUsage /> : null}
+                {hydrated ? <CanvasAllTasks projects={projects} /> : null}
 
                 {hydrated && projects.length ? (
                     <div className="flex flex-wrap items-center gap-3">

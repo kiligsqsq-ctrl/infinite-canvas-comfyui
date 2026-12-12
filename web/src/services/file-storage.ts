@@ -6,6 +6,17 @@ export type UploadedFile = { url: string; storageKey: string; bytes: number; mim
 const store = localforage.createInstance({ name: "infinite-canvas", storeName: "media_files" });
 const objectUrls = new Map<string, string>();
 
+export async function readMediaStorageUsage() {
+    const usage = { video: { files: 0, bytes: 0 }, audio: { files: 0, bytes: 0 }, other: { files: 0, bytes: 0 } };
+    await store.iterate<Blob, void>((blob, key) => {
+        if (key.startsWith("trash:")) return;
+        const kind = key.startsWith("video:") ? "video" : key.startsWith("audio:") ? "audio" : "other";
+        usage[kind].files++;
+        usage[kind].bytes += blob.size;
+    });
+    return usage;
+}
+
 export async function uploadMediaFile(input: string | Blob, prefix = "file"): Promise<UploadedFile> {
     const blob = typeof input === "string" ? await (await fetch(input)).blob() : input;
     const storageKey = `${prefix}:${nanoid()}`;
@@ -22,7 +33,7 @@ export async function resolveMediaUrl(storageKey?: string, fallback = "") {
     if (cached) return cached;
     let blob: Blob | null;
     try {
-        blob = await store.getItem<Blob>(storageKey);
+        blob = await getMediaBlob(storageKey);
     } catch {
         return fallback;
     }
@@ -33,7 +44,7 @@ export async function resolveMediaUrl(storageKey?: string, fallback = "") {
 }
 
 export async function getMediaBlob(storageKey: string) {
-    return store.getItem<Blob>(storageKey);
+    return await store.getItem<Blob>(storageKey) ?? await store.getItem<Blob>("trash:" + storageKey);
 }
 
 export async function setMediaBlob(storageKey: string, blob: Blob) {

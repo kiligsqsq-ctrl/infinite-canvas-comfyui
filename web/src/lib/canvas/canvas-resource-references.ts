@@ -8,6 +8,37 @@ import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/ty
 
 export type CanvasResourceKind = "image" | "video" | "audio" | "text";
 
+type IndexedEdge = { edge: CanvasConnection; order: number };
+const nodeIndexes = new WeakMap<CanvasNodeData[], Map<string, CanvasNodeData>>();
+const edgeIndexes = new WeakMap<CanvasConnection[], { incoming: Map<string, IndexedEdge[]>; outgoing: Map<string, IndexedEdge[]> }>();
+
+function indexNodes(nodes: CanvasNodeData[]) {
+    let index = nodeIndexes.get(nodes);
+    if (!index) {
+        index = new Map(nodes.map((node) => [node.id, node]));
+        nodeIndexes.set(nodes, index);
+    }
+    return index;
+}
+
+function indexEdges(connections: CanvasConnection[]) {
+    const existing = edgeIndexes.get(connections);
+    if (existing) return existing;
+    const incoming = new Map<string, IndexedEdge[]>(), outgoing = new Map<string, IndexedEdge[]>();
+    connections.forEach((edge, order) => {
+        const indexed = { edge, order };
+        const starts = outgoing.get(edge.fromNodeId);
+        if (starts) starts.push(indexed);
+        else outgoing.set(edge.fromNodeId, [indexed]);
+        const ends = incoming.get(edge.toNodeId);
+        if (ends) ends.push(indexed);
+        else incoming.set(edge.toNodeId, [indexed]);
+    });
+    const result = { incoming, outgoing };
+    edgeIndexes.set(connections, result);
+    return result;
+}
+
 export type CanvasResourceReference = {
     id: string;
     nodeId: string;
@@ -20,7 +51,12 @@ export type CanvasResourceReference = {
 };
 
 export function buildNodeMentionReferences(node: CanvasNodeData, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
+    if (hasStableVideoReferences(node)) return labelResourceNodes(getGenerationResourceNodes(node.id, nodes, connections), true);
     return labelResourceNodes(getMentionResourceNodes(node.id, nodes, connections), true);
+}
+
+export function hasStableVideoReferences(node: CanvasNodeData | undefined) {
+    return node?.type === CanvasNodeType.Video || (node?.type === CanvasNodeType.Config && node.metadata?.generationMode === "video");
 }
 
 export function buildCanvasResourceReferences(nodes: CanvasNodeData[]) {
@@ -54,14 +90,29 @@ export async function resolveCanvasReferenceImages(references: CanvasResourceRef
 export function getMentionResourceNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
     const merged = mergeResourceNodes(getConnectedConfigResourceNodes(nodeId, nodes, connections), getContextResourceNodes(nodeId, nodes, connections));
     if (merged.length) return merged;
-    const node = nodes.find((item) => item.id === nodeId);
+    const node = indexNodes(nodes).get(nodeId);
     return node && isResourceNode(node) ? [node] : [];
 }
 
-export function getGenerationResourceNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
+export function getGenerationResourceNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], includeUnavailable = false) {
     // Merge the config-node references with the node's direct incoming references: keeping only one path silently
     // dropped directly connected media (or duplicated it when the same asset was connected twice).
-    return mergeResourceNodes(getConnectedConfigResourceNodes(nodeId, nodes, connections), getContextResourceNodes(nodeId, nodes, connections));
+    const byId = indexNodes(nodes);
+    const stable = hasStableVideoReferences(byId.get(nodeId));
+    if (!stable && !includeUnavailable) return mergeResourceNodes(getConnectedConfigResourceNodes(nodeId, nodes, connections), getContextResourceNodes(nodeId, nodes, connections));
+    const configId = configTargetId(nodeId, nodes, connections);
+    const incoming = indexEdges(connections).incoming;
+    const direct = incoming.get(nodeId) ?? [];
+    const relevant = configId && configId !== nodeId ? [...direct, ...(incoming.get(configId) ?? [])].sort((a, b) => a.order - b.order) : direct;
+    const seen = new Set<string>();
+    return relevant.flatMap(({ edge: { fromNodeId } }) => {
+        if (fromNodeId === nodeId || seen.has(fromNodeId)) return [];
+        const node = byId.get(fromNodeId);
+        const missingMedia = node?.metadata?.missingMedia && (node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio);
+        if (!node || (!(includeUnavailable && missingMedia) && (!isResourceNode(node) || (node.type !== CanvasNodeType.Text && !node.metadata?.content)))) return [];
+        seen.add(fromNodeId);
+        return [node];
+    });
 }
 
 function mergeResourceNodes(...groups: CanvasNodeData[][]) {
@@ -75,8 +126,10 @@ function mergeResourceNodes(...groups: CanvasNodeData[][]) {
 }
 
 export function buildReferenceConnectionLabels(targetNodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
-    const labelsByNodeId = new Map(labelResourceNodes(getContextResourceNodes(targetNodeId, nodes, connections), true).map((reference) => [reference.nodeId, reference.label]));
-    return new Map(connections.filter((connection) => connection.toNodeId === targetNodeId).flatMap((connection) => {
+    const stable = hasStableVideoReferences(indexNodes(nodes).get(targetNodeId));
+    const resources = stable ? getGenerationResourceNodes(targetNodeId, nodes, connections) : getContextResourceNodes(targetNodeId, nodes, connections);
+    const labelsByNodeId = new Map(labelResourceNodes(resources, true).map((reference) => [reference.nodeId, reference.label]));
+    return new Map((indexEdges(connections).incoming.get(targetNodeId) ?? []).flatMap(({ edge: connection }) => {
         const label = labelsByNodeId.get(connection.fromNodeId);
         return label ? [[connection.id, label] as const] : [];
     }));
@@ -84,9 +137,9 @@ export function buildReferenceConnectionLabels(targetNodeId: string, nodes: Canv
 
 function getContextResourceNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
     const byId = new Map<string, CanvasNodeData>();
-    for (const connection of connections) {
-        if (connection.toNodeId !== nodeId) continue;
-        const source = nodes.find((node) => node.id === connection.fromNodeId);
+    const nodeIndex = indexNodes(nodes);
+    for (const { edge: connection } of indexEdges(connections).incoming.get(nodeId) ?? []) {
+        const source = nodeIndex.get(connection.fromNodeId);
         // Duplicate edges to the same media node must not count as multiple references.
         if (source && isResourceNode(source) && !byId.has(source.id)) byId.set(source.id, source);
     }
@@ -94,9 +147,14 @@ function getContextResourceNodes(nodeId: string, nodes: CanvasNodeData[], connec
 }
 
 function getConnectedConfigResourceNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
-    const configConnection = connections.find((connection) => connection.fromNodeId === nodeId && nodes.find((node) => node.id === connection.toNodeId)?.type === CanvasNodeType.Config);
-    if (!configConnection) return [];
-    return getContextResourceNodes(configConnection.toNodeId, nodes, connections).filter((node) => node.id !== nodeId);
+    const configId = configTargetId(nodeId, nodes, connections);
+    if (!configId) return [];
+    return getContextResourceNodes(configId, nodes, connections).filter((node) => node.id !== nodeId);
+}
+
+function configTargetId(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
+    const nodeIndex = indexNodes(nodes);
+    return indexEdges(connections).outgoing.get(nodeId)?.find(({ edge }) => nodeIndex.get(edge.toNodeId)?.type === CanvasNodeType.Config)?.edge.toNodeId;
 }
 
 function labelResourceNodes(nodes: CanvasNodeData[], active: boolean) {

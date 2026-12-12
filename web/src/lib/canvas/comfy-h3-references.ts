@@ -5,6 +5,7 @@ type ReferenceKind = (typeof h3ReferenceKinds)[number];
 type ReferenceSlot = {
     loaders: ComfyInputBinding[];
     inputs: ComfyInputBinding[];
+    bridges: string[];
 };
 
 const conditioningPattern = /^MiniMaxH3(?:Audio|Video)?Conditioning/i;
@@ -15,6 +16,10 @@ const referencePorts: Record<ReferenceKind, RegExp> = {
     audio: /^(?:ref_audios\.ref_audio|reference_audios\.reference_audio)_(\d+)$/,
 };
 const videoAudioPort = /^(?:ref_video_audios\.ref_video_audio|reference_video_audios\.reference_video_audio)_(\d+)$/;
+
+function linkedNode(value: unknown, output: number) {
+    return Array.isArray(value) && value.length === 2 && value[1] === output ? String(value[0]) : "";
+}
 
 function normalizeH3AudioLinks(source: ComfyWorkflow) {
     const workflow = { ...source };
@@ -60,17 +65,26 @@ export function getH3PromptEnhancedReferences(source: ComfyWorkflow) {
     for (const kind of h3ReferenceKinds) {
         const byIndex = new Map<number, ReferenceSlot>();
         const indexByLoader = new Map<string, number>();
-        const imageConsumers = new Map<string, number[]>();
+        const consumers = new Map<string, number[]>();
+        const samplingVideos = new Map<number, Set<string>>();
+        const mergedVideos: Array<{ index: number; loaderId: string; nodeId: string }> = [];
         const loaderType = new RegExp(`^(?:vhs[_-]?)?load${kind}(?:$|[_ (])`, "i");
         for (const [nodeId, node] of Object.entries(workflow)) {
             if (!conditioningPattern.test(node.class_type || "") && !enhancerPattern.test(node.class_type || "")) continue;
             const indexes: number[] = [];
-            if (kind === "image") imageConsumers.set(nodeId, indexes);
+            if (kind === "image" || conditioningPattern.test(node.class_type || "") || Object.keys(node.inputs).some((key) => referencePorts[kind].test(key))) consumers.set(nodeId, indexes);
             for (const [inputName, input] of Object.entries(node.inputs)) {
                 const match = inputName.match(referencePorts[kind]);
                 if (!match) continue;
                 const index = Number(match[1]);
-                const loaderId = Array.isArray(input) && input.length === 2 && input[1] === 0 ? String(input[0]) : "";
+                const originId = linkedNode(input, 0);
+                const origin = workflow[originId];
+                const bridge = kind === "video" && enhancerPattern.test(node.class_type || "") && origin?.class_type === "GH_AudioVideoMerger" ? origin : undefined;
+                const loaderId = bridge ? linkedNode(bridge.inputs["图像"], 0) : originId;
+                if (bridge && (!loaderId || linkedNode(bridge.inputs["音频"], 2) !== loaderId)) {
+                    error ||= `节点 ${originId} 合并的画面与音轨必须来自同一个视频加载节点`;
+                    continue;
+                }
                 const loader = workflow[loaderId];
                 if (!loader || !loaderType.test(loader.class_type || "") || typeof loader.inputs[kind] !== "string") {
                     error ||= `节点 ${nodeId} 的参考输入 ${inputName} 没有直连可识别的${kind === "image" ? "图片" : kind === "video" ? "视频" : "音频"}加载节点`;
@@ -81,33 +95,53 @@ export function getH3PromptEnhancedReferences(source: ComfyWorkflow) {
                 }
                 indexByLoader.set(loaderId, index);
                 indexes.push(index);
-                const slot = byIndex.get(index) || { loaders: [], inputs: [] };
+                const slot = byIndex.get(index) || { loaders: [], inputs: [], bridges: [] };
                 if (!slot.loaders.some((binding) => binding.nodeId === loaderId)) slot.loaders.push({ nodeId: loaderId, inputName: kind });
+                if (bridge) {
+                    if (!slot.bridges.includes(originId)) slot.bridges.push(originId);
+                    mergedVideos.push({ index, loaderId, nodeId });
+                } else if (kind === "video" && conditioningPattern.test(node.class_type || "")) {
+                    const loaders = samplingVideos.get(index) ?? new Set<string>();
+                    loaders.add(loaderId);
+                    samplingVideos.set(index, loaders);
+                }
                 slot.inputs.push({ nodeId, inputName });
                 byIndex.set(index, slot);
             }
         }
         const ordered = [...byIndex.keys()].sort((a, b) => a - b);
         if (ordered.some((index, position) => index !== position)) error ||= "工作流的参考槽位编号不连续，无法与画布素材一一对应";
-        if (kind === "image") {
-            for (const [nodeId, indexes] of imageConsumers) {
-                if (ordered.some((index) => !indexes.includes(index))) error ||= `节点 ${nodeId} 的图片参考槽位与双采工作流其他节点不一致`;
-            }
+        for (const [nodeId, indexes] of consumers) {
+            if (ordered.some((index) => !indexes.includes(index))) error ||= `节点 ${nodeId} 的${kind === "image" ? "图片" : kind === "video" ? "视频" : "独立音频"}参考槽位与其他采样节点不一致`;
         }
         if (kind === "video") {
+            for (const { index, loaderId, nodeId } of mergedVideos) {
+                const sources = samplingVideos.get(index);
+                if (sources?.size !== 1 || !sources.has(loaderId)) error ||= `节点 ${nodeId} 的合并参考视频 ${index + 1} 与双采同编号的视频不是同一来源`;
+            }
+            const audioConsumers = new Map<string, Set<number>>();
             for (const [nodeId, node] of Object.entries(workflow)) {
                 if (!conditioningPattern.test(node.class_type || "")) continue;
+                const indexes = new Set<number>();
+                audioConsumers.set(nodeId, indexes);
                 for (const [inputName, input] of Object.entries(node.inputs)) {
                     const match = inputName.match(videoAudioPort);
                     if (!match) continue;
                     const slot = byIndex.get(Number(match[1]));
                     const loaderId = Array.isArray(input) && input.length === 2 && input[1] === 2 ? String(input[0]) : "";
-                    if (!slot?.loaders.some((loader) => loader.nodeId === loaderId)) {
+                    const videoBinding = slot?.inputs.find((binding) => binding.nodeId === nodeId && referencePorts.video.test(binding.inputName));
+                    const video = videoBinding ? node.inputs[videoBinding.inputName] : undefined;
+                    if (!slot || !loaderId || !Array.isArray(video) || String(video[0]) !== loaderId) {
                         error ||= `节点 ${nodeId} 的视频音轨 ${inputName} 与同编号的视频参考来源不一致`;
                         continue;
                     }
                     slot.inputs.push({ nodeId, inputName });
+                    indexes.add(Number(match[1]));
                 }
+            }
+            const expectedAudio = new Set([...audioConsumers.values()].flatMap((indexes) => [...indexes]));
+            for (const [nodeId, indexes] of audioConsumers) {
+                if ([...expectedAudio].some((index) => !indexes.has(index))) error ||= `节点 ${nodeId} 的视频自带音轨槽位与其他采样节点不一致`;
             }
         }
         slots[kind] = ordered.map((index) => byIndex.get(index)!);

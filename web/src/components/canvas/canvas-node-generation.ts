@@ -7,7 +7,7 @@ import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
-import { getGenerationResourceNodes } from "@/lib/canvas/canvas-resource-references";
+import { getGenerationResourceNodes, hasStableVideoReferences } from "@/lib/canvas/canvas-resource-references";
 import { resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
 
 export type NodeGenerationContext = {
@@ -37,18 +37,24 @@ export async function shouldIncludeAllVideoReferences(config: AiConfig) {
     return Boolean(preset && isH3PromptEnhancedWorkflow(preset.workflow));
 }
 
-export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string, includeAllConnected = false): NodeGenerationContext {
-    const inputs = buildNodeGenerationInputs(nodeId, nodes, connections);
+export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string, includeAllConnected = false, inputs = buildNodeGenerationInputs(nodeId, nodes, connections)): NodeGenerationContext {
     const sourceNode = nodes.find((node) => node.id === nodeId);
+    if (includeAllConnected || hasStableVideoReferences(sourceNode)) {
+        const missing = getGenerationResourceNodes(nodeId, nodes, connections, true).find((node) => node.metadata?.missingMedia);
+        if (missing) throw new Error(i18n.t("canvas.referenceResourceMissing", { title: missing.title || missing.id }));
+    }
     if (!includeAllConnected && sourceNode?.type === CanvasNodeType.Config && Boolean(sourceNode.metadata?.composerContent?.trim())) {
         return buildComposerGenerationContext(inputs, prompt);
     }
-    if (includeAllConnected && prompt.includes("@[node:")) {
+    if (includeAllConnected || hasStableVideoReferences(sourceNode)) {
+        if (includeAllConnected && /(?:图片|视频|音频|\b(?:image|video|audio))\s*\d+(?!\d|\.\d|\s*(?:秒|分钟|帧|s\b|secs?\b|seconds?\b|mins?\b|minutes?\b|frames?\b))/i.test(prompt.replace(/@\[node:[^\]]+\]/g, ""))) {
+            throw new Error(i18n.t("canvas.legacyReferenceLabel"));
+        }
         const counts = { image: 0, video: 0, audio: 0, text: 0 };
         const labels = new Map(inputs.map((input) => [input.nodeId, generationLabel(input.type, counts[input.type]++)]));
         prompt = prompt.replace(/@\[node:([^\]]+)\]/g, (_mention, id: string) => {
             const label = labels.get(id);
-            if (!label) throw new Error(i18n.t("canvas.referenceResourceMissing", { title: id }));
+            if (!label) throw new Error(i18n.t("canvas.disconnectedReference"));
             return label;
         });
     }
@@ -71,6 +77,18 @@ export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData
         videoCount: referenceVideos.length,
         audioCount: referenceAudios.length,
     };
+}
+
+export function equalGenerationReferences(a: NodeGenerationContext, b: NodeGenerationContext) {
+    return a.prompt === b.prompt && (["referenceImages", "referenceVideos", "referenceAudios"] as const).every((kind) => {
+        const left = a[kind];
+        const right = b[kind];
+        return left.length === right.length && left.every((item, index) => {
+            const other = right[index];
+            const fields = Object.entries(item);
+            return fields.length === Object.keys(other).length && fields.every(([key, value]) => Reflect.get(other, key) === value);
+        });
+    });
 }
 
 function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: string): NodeGenerationContext {

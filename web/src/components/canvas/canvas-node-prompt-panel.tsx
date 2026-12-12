@@ -108,6 +108,7 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
             ) : null}
             <CanvasPromptChipInput
                 value={prompt}
+                stableReferences={node.type === CanvasNodeType.Video}
                 references={mentionReferences}
                 onChange={updatePrompt}
                 onSubmit={submit}
@@ -177,6 +178,7 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
             <Modal title={t("canvas.promptPanel.editorTitle")} open={expanded} centered width={760} footer={null} onCancel={() => setExpanded(false)} destroyOnHidden>
                 <div data-canvas-no-zoom className="pt-2" onWheelCapture={(event) => event.stopPropagation()}>
                     <CanvasPromptChipInput
+                        stableReferences={node.type === CanvasNodeType.Video}
                         value={prompt}
                         references={mentionReferences}
                         onChange={updatePrompt}

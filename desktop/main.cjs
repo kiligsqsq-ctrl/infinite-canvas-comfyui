@@ -27,7 +27,7 @@ const CONTENT_SECURITY_POLICY = [
     "script-src 'self' blob:",
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob: http: https:",
-    "media-src 'self' data: blob: http: https:",
+    `media-src 'self' ${LOCAL_PROXY_ORIGIN} data: blob: http: https:`,
     "font-src 'self' data:",
     `connect-src 'self' ${LOCAL_PROXY_ORIGIN} blob: http: https: ws: wss:`,
     "worker-src 'self' blob:",

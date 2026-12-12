@@ -4,7 +4,7 @@ const DESKTOP_PROXY_ORIGIN = "canvas-local://proxy/";
 let installed = false;
 
 export function isDesktopRuntime() {
-    return window.infiniteCanvasDesktop?.isDesktop === true;
+    return typeof window !== "undefined" && window.infiniteCanvasDesktop?.isDesktop === true;
 }
 
 export function installDesktopNetworkBridge() {
@@ -57,6 +57,13 @@ function desktopProxyUrl(target: string) {
     url.searchParams.set("url", target);
     return url.href;
 }
+
+export function localMediaPlaybackUrl(target: string) {
+    if (!shouldProxy(target)) return undefined;
+    return isDesktopRuntime() ? desktopProxyUrl(target) : target;
+}
+
+export const isLocalMediaTarget = shouldProxy;
 
 function shouldProxy(value: string) {
     try {

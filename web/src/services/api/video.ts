@@ -7,7 +7,7 @@ import { getMediaBlob, uploadMediaFile, type UploadedFile } from "@/services/fil
 import { getImageBlob, imageToDataUrl } from "@/services/image-storage";
 import { boolConfig, buildSeedancePromptText, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedanceVideoReferenceError, SEEDANCE_REFERENCE_LIMITS } from "@/lib/seedance-video";
 import { buildApiUrl, channelRequiresApiKey, modelOptionName, resolveModelRequestConfig, resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
-import { runComfyWorkflow, type ComfyMediaReference } from "./comfy-workflow";
+import { runComfyWorkflow, type ComfyMediaReference, type ComfyVideoOutput } from "./comfy-workflow";
 import { bearerAuthHeaders } from "./auth-headers";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
@@ -24,7 +24,7 @@ type SeedanceTask = {
     video_url?: string;
 };
 type ApiEnvelope<T> = T | { code?: number | string; data?: T | null; msg?: string; message?: string; error?: { message?: string } };
-type RequestOptions = { signal?: AbortSignal };
+type RequestOptions = { signal?: AbortSignal; onVideoOutput?: (output: ComfyVideoOutput) => void; onVideoJob?: (job: { promptId: string; origin: string }) => void; onCancelUnconfirmed?: (promptId: string) => void };
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
 export type VideoGenerationResult = { blob?: Blob; url?: string; mimeType?: string };
@@ -107,9 +107,13 @@ async function createComfyVideoTask(config: AiConfig, model: string, workflowId:
                 if (image.storageKey) {
                     const stored = await getImageBlob(image.storageKey);
                     if (stored) return stored;
+                    throw new Error(apiText("referenceImageReadFailed"));
                 }
                 const url = image.dataUrl || image.url || (await imageToDataUrl(image));
-                return (await fetch(url)).blob();
+                if (!url) throw new Error(apiText("referenceImageReadFailed"));
+                const response = await fetch(url, { signal: options?.signal });
+                if (!response.ok) throw new Error(apiText("referenceImageReadFailed"));
+                return response.blob();
             }),
         ),
         Promise.all(videoReferences.map(toComfyMediaReference)),
@@ -125,7 +129,7 @@ async function createComfyVideoTask(config: AiConfig, model: string, workflowId:
             videos,
             audios,
             params: {
-                seconds: normalizeVideoSeconds(config.videoSeconds, model),
+                seconds: Math.max(1, Math.floor(Number(config.videoSeconds) || 5)),
                 size: normalizeVideoSize(config.size),
                 resolution: normalizeVideoResolution(config.vquality, model, config.size, config.serviceType === "comfyui"),
                 ratio: config.size,
@@ -133,6 +137,9 @@ async function createComfyVideoTask(config: AiConfig, model: string, workflowId:
                 watermark: boolConfig(config.videoWatermark, false),
             },
             signal: options?.signal,
+            onVideoOutput: options?.onVideoOutput,
+            onVideoJob: options?.onVideoJob,
+            onCancelUnconfirmed: options?.onCancelUnconfirmed,
         }),
     };
     const id = nanoid();
@@ -142,6 +149,7 @@ async function createComfyVideoTask(config: AiConfig, model: string, workflowId:
 
 async function toComfyMediaReference(reference: ReferenceVideo | ReferenceAudio): Promise<ComfyMediaReference> {
     let blob = reference.storageKey ? await getMediaBlob(reference.storageKey) : null;
+    if (reference.storageKey && !blob) throw new Error("参考视频或音频文件已丢失，请重新导入。");
     if (!blob && /^(blob:|data:)/i.test(reference.url)) {
         try {
             const response = await fetch(reference.url);

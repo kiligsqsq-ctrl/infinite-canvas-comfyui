@@ -1,3 +1,6 @@
+import type { ReferenceImage } from "./image";
+import type { ReferenceAudio, ReferenceVideo } from "./media";
+
 export type Position = {
     x: number;
     y: number;
@@ -69,6 +72,17 @@ export type CanvasNodeMetadata = {
     audioSpeed?: string;
     audioInstructions?: string;
     references?: string[];
+    comfyVideoJob?: { promptId: string; origin: string };
+    videoRetry?: {
+        deliveryId?: string;
+        prompt: string;
+        workflowId?: string;
+        workflowUpdatedAt?: string;
+        options: { model: string; size: string; videoSeconds: string; vquality: string; videoGenerateAudio: string; videoWatermark: string };
+        images: ReferenceImage[];
+        videos: ReferenceVideo[];
+        audios: ReferenceAudio[];
+    };
     naturalWidth?: number;
     naturalHeight?: number;
     freeResize?: boolean;

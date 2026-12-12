@@ -12,6 +12,14 @@ import { CanvasNodeType, type CanvasNodeData, type CanvasNodeImage, type Positio
 import type { CanvasNodeContext, CanvasPluginHost } from "@/types/canvas-plugin";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { useTranslation } from "react-i18next";
+import { useParams } from "react-router-dom";
+import { recoverTaskVideo, deliverVideoNodes, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
+import { useEffectiveConfig } from "@/stores/use-config-store";
+import { resolveMediaUrl, uploadMediaFile } from "@/services/file-storage";
+import { uploadImage } from "@/services/image-storage";
+import { extractVideoFrame, extractVideoAudio } from "@/services/video-frame";
+import { audioMetadata, imageMetadata } from "@/lib/canvas/canvas-node-factory";
+import { nanoid } from "nanoid";
 
 type ResizeCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
 const selectionBlue = "#2f80ff";
@@ -641,14 +649,111 @@ function EmptyImageContent({ theme }: NodeContentRendererProps) {
 
 function VideoNodeContent({ node, theme }: NodeContentRendererProps) {
     const { t } = useTranslation();
+    const { id = "" } = useParams<{ id: string }>();
+    const config = useEffectiveConfig();
+    const transfer = useVideoDeliveries((state) => state[videoDeliveryKey(id, node.id)]);
+    const [playingUrl, setPlayingUrl] = useState<string>();
+    const [readyUrl, setReadyUrl] = useState<string>();
+    const [recovering, setRecovering] = useState(false);
+    const [recoveryError, setRecoveryError] = useState("");
+    const videoRef = useRef<HTMLVideoElement>(null);
+    const [extracting, setExtracting] = useState(false);
+    const [frameError, setFrameError] = useState(false);
+    const job = node.metadata?.comfyVideoJob;
+    const workflowId = node.metadata?.videoRetry?.workflowId;
+    const model = node.metadata?.videoRetry?.options.model;
+    const recover = async () => {
+        if (!job || !workflowId || !model || recovering) return;
+        setRecovering(true);
+        setRecoveryError("");
+        try {
+            await recoverTaskVideo(id, node, config);
+        } catch (error) {
+            setRecoveryError(error instanceof Error ? error.message : String(error));
+        } finally {
+            setRecovering(false);
+        }
+    };
+    const source = playingUrl || transfer?.playbackUrl || node.metadata?.content;
+    const [seconds, setSeconds] = useState("0");
+    const capture = async (target: "start" | "current" | "end" | "time" | "audio") => {
+        if (!node.metadata?.storageKey || extracting) return;
+        setExtracting(true);
+        setFrameError(false);
+        try {
+            const storedUrl = await resolveMediaUrl(node.metadata.storageKey);
+            if (!storedUrl) throw new Error("MISSING_VIDEO");
+            if (target === "audio") {
+                const audio = await uploadMediaFile(await extractVideoAudio(storedUrl, node.metadata.durationMs), "audio");
+                deliverVideoNodes(id, (items) => {
+                    const origin = items.find((item) => item.id === node.id);
+                    if (!origin) return items;
+                    return [...items, { id: nanoid(), type: CanvasNodeType.Audio, title: origin.title + " · WAV",
+                        position: { x: origin.position.x + origin.width + 48, y: origin.position.y + origin.height + 24 },
+                        width: 320, height: 128, metadata: audioMetadata(audio) }];
+                });
+                return;
+            }
+            const timestamp = target === "current" ? videoRef.current?.currentTime ?? 0 : target === "time" ? Number(seconds) : target;
+            const { image, timestamp: actual } = await extractVideoFrame(storedUrl, timestamp);
+            const uploaded = await uploadImage(image);
+            deliverVideoNodes(id, (items) => {
+                const origin = items.find((item) => item.id === node.id);
+                if (!origin) return items;
+                const scale = Math.min(1, 360 / Math.max(uploaded.width, uploaded.height));
+                return [...items, {
+                    id: nanoid(), type: CanvasNodeType.Image,
+                    title: `${origin.title} · ${actual.toFixed(2)}s`,
+                    position: { x: origin.position.x + origin.width + 48, y: origin.position.y },
+                    width: Math.max(1, uploaded.width * scale), height: Math.max(1, uploaded.height * scale),
+                    metadata: imageMetadata(uploaded),
+                }];
+            });
+        } catch {
+            setFrameError(true);
+        } finally { setExtracting(false); }
+    };
+    if (transfer || source) return (
+        <div className="relative h-full w-full" data-canvas-no-zoom>
+            {source ? <video ref={videoRef} src={source} controls playsInline preload={transfer ? "auto" : "metadata"} className="h-full w-full rounded-[18px] bg-black object-contain"
+                onLoadedData={() => setReadyUrl(source)}
+                onPlay={() => setPlayingUrl(source)}
+                onPause={() => setPlayingUrl(undefined)}
+                onEnded={() => setPlayingUrl(undefined)} /> : null}
+            {transfer ? (
+                <div className="absolute left-2 top-2 rounded bg-black/75 px-2 py-1 text-xs text-white" role="status">
+                    {transfer.status === "failed" ? t("canvas.videoSaveFailed") : readyUrl && readyUrl === source ? t("canvas.videoPlayableSaving") : t("canvas.videoOutputSaving")}
+                    {transfer.retry ? <button type="button" className="ml-2 underline" onClick={(event) => { event.stopPropagation(); transfer.retry?.(); }}>{t("canvas.retrySave")}</button> : null}
+                </div>
+            ) : null}
+            {node.metadata?.storageKey && !transfer ? <details className="absolute right-2 top-2 rounded bg-black/75 p-1.5 text-xs text-white" onPointerDown={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()}>
+                <summary className="cursor-pointer">{t("canvas.videoFrameTools")}</summary>
+                <div className="mt-1 grid gap-1">
+                    {(["start", "current", "end"] as const).map((target) => (
+                        <button key={target} type="button" className="text-left underline" disabled={extracting} onClick={() => void capture(target)}>{t(`canvas.videoFrame.${target}`)}</button>
+                    ))}
+                    <div className="flex gap-1">
+                        <input type="number" min={0} step="0.01" value={seconds} onChange={(event) => setSeconds(event.target.value)} className="w-16 rounded border" aria-label={t("canvas.videoFrame.time")} />
+                        <button disabled={extracting || !seconds || Number(seconds) < 0} onClick={() => void capture("time")}>{t("canvas.videoFrame.time")}</button>
+                    </div>
+                    <button type="button" className="text-left underline" disabled={extracting} onClick={() => void capture("audio")}>{t("canvas.videoFrame.audio")}</button>
+                    {frameError ? <span role="alert">{t("canvas.videoFrame.failed")}</span> : null}
+                </div>
+            </details> : null}
+        </div>
+    );
     if (!node.metadata?.content)
         return (
             <div className="flex h-full w-full flex-col items-center justify-center gap-3" style={{ color: theme.node.placeholder }}>
                 <Video className="size-7 opacity-35" />
                 <span className="text-sm">{t("canvas.node.emptyVideo")}</span>
+                {job && workflowId && model && node.metadata?.status !== "loading" ? (
+                    <button type="button" className="text-xs underline" disabled={recovering} onClick={(event) => { event.stopPropagation(); void recover(); }}>{t("canvas.videoRecover")}</button>
+                ) : null}
+                {recoveryError ? <span role="alert" className="max-w-full px-2 text-center text-xs">{recoveryError}</span> : null}
             </div>
         );
-    return <video src={node.metadata.content} controls className="h-full w-full rounded-[18px] bg-black object-contain" />;
+    return null;
 }
 
 function AudioNodeContent({ node, theme }: NodeContentRendererProps) {

@@ -2,7 +2,8 @@ import axios from "axios";
 
 import { getH3PromptEnhancedReferences, h3ReferenceKinds, isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
 import { isComfyFrameCountInput } from "@/lib/canvas/comfy-workflow-bindings";
-import { isDesktopRuntime } from "@/lib/desktop-runtime";
+import { videoPresetSize } from "@/lib/canvas/video-preset-size";
+import { isDesktopRuntime, isLocalMediaTarget, localMediaPlaybackUrl } from "@/lib/desktop-runtime";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import type { AiConfig, ModelCapability } from "@/stores/use-config-store";
 import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping, ComfyWorkflowPreset } from "@/types/comfy-workflow";
@@ -30,7 +31,12 @@ type RunComfyWorkflowArgs = {
     audios?: ComfyMediaReference[];
     params?: Record<string, unknown>;
     signal?: AbortSignal;
+    onVideoOutput?: (output: ComfyVideoOutput) => void;
+    onVideoJob?: (job: { promptId: string; origin: string }) => void;
+    onCancelUnconfirmed?: (promptId: string) => void;
 };
+
+export type ComfyVideoOutput = { playbackUrl?: string; download: (signal?: AbortSignal) => Promise<Blob> };
 
 type ComfyOutputFile = {
     filename: string;
@@ -66,7 +72,7 @@ export async function checkComfyWorkflowCompatibility(baseUrl: string, apiKey: s
     return { requiredNodeTypes, missingNodeTypes: requiredNodeTypes.filter((nodeType) => !installedNodeTypes.has(nodeType)) };
 }
 
-export async function runComfyWorkflow({ workflowId, capability, config, prompt, images = [], videos = [], audios = [], params = {}, signal }: RunComfyWorkflowArgs): Promise<Blob> {
+export async function runComfyWorkflow({ workflowId, capability, config, prompt, images = [], videos = [], audios = [], params = {}, signal, onVideoOutput, onVideoJob, onCancelUnconfirmed }: RunComfyWorkflowArgs): Promise<Blob> {
     const preset = await requireComfyWorkflowPreset(workflowId, capability);
     const workflow = cloneWorkflow(preset.workflow);
     const mapping = preset.mapping;
@@ -112,12 +118,14 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
     // Submit with one automatic prune: broken output branches in the user's workflow (disconnected save nodes etc.)
     // make ComfyUI ignore the whole prompt, so drop those branch outputs and retry once.
     const outputNodeId = String(mapping.outputNodeId || "");
+    const clientId = createUniqueId("canvas");
     const submitOnce = async (candidate: ComfyWorkflow, allowPrune: boolean): Promise<string> => {
         try {
             const response = await axios.post<{ prompt_id?: string }>(
                 `${comfyUrl}/prompt`,
-                { prompt: candidate, client_id: createUniqueId("canvas") },
-                { headers: { ...headers, "Content-Type": "application/json" }, signal },
+                { prompt: candidate, client_id: clientId },
+                // Let an in-flight submission return its ID so a stop can cancel exactly this job.
+                { headers: { ...headers, "Content-Type": "application/json" }, timeout: 30000 },
             );
             if (!response.data?.prompt_id) throw new Error("ComfyUI 没有返回任务 ID");
             return response.data.prompt_id;
@@ -126,7 +134,7 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
             if (nodeErrors) {
                 const hasOutputNodeError = nodeErrors.has(outputNodeId);
                 const prunable = [...nodeErrors.entries()].filter(([nodeId]) => nodeId !== outputNodeId);
-                if (allowPrune && prunable.length && !hasOutputNodeError) {
+                if (!signal?.aborted && allowPrune && prunable.length && !hasOutputNodeError) {
                     for (const [nodeId] of prunable) delete candidate[nodeId];
                     return submitOnce(candidate, false);
                 }
@@ -136,28 +144,52 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
             throw new Error(`ComfyUI 拒绝了工作流：${errorDetail(error)}`);
         }
     };
-    const promptId = await submitOnce(workflow, !h3Uploads);
-    const cancelListener = () => void cancelComfyPrompt(comfyUrl, headers, promptId);
+    signal?.throwIfAborted();
+    const completion = capability === "video" && !config.apiKey ? listenForComfyCompletion(comfyUrl, clientId) : undefined;
+    let promptId: string;
+    try { promptId = await submitOnce(workflow, !h3Uploads); }
+    catch (error) {
+        completion?.close();
+        if (signal?.aborted) { onCancelUnconfirmed?.(""); signal.throwIfAborted(); }
+        throw error;
+    }
+    if (capability === "video") onVideoJob?.({ promptId, origin: new URL(comfyUrl).origin });
+    const cancelListener = () => void cancelComfyPrompt(comfyUrl, headers, promptId).then((confirmed) => { if (!confirmed) onCancelUnconfirmed?.(promptId); });
     if (signal?.aborted) cancelListener();
     else signal?.addEventListener("abort", cancelListener, { once: true });
 
     try {
-        const outputFile = await waitForComfyOutput(comfyUrl, headers, promptId, mapping.outputNodeId, capability, signal);
+        const outputFile = await waitForComfyOutput(comfyUrl, headers, promptId, mapping.outputNodeId, capability, signal, completion);
         const query = new URLSearchParams({ filename: outputFile.filename, subfolder: outputFile.subfolder || "", type: outputFile.type || "output" });
+        const viewUrl = `${comfyUrl}/view?${query.toString()}`;
+        const download = async (downloadSignal?: AbortSignal) => (await axios.get<Blob>(viewUrl, { headers, responseType: "blob", signal: downloadSignal })).data;
+        signal?.removeEventListener("abort", cancelListener);
+        if (capability === "video" && onVideoOutput) onVideoOutput({ playbackUrl: config.apiKey ? undefined : localMediaPlaybackUrl(viewUrl), download });
         try {
-            return (
-                await axios.get<Blob>(`${comfyUrl}/view?${query.toString()}`, {
-                    headers,
-                    responseType: "blob",
-                    signal,
-                })
-            ).data;
+            return await download(signal);
         } catch (error) {
             throw new Error(`从 ComfyUI 下载生成结果失败：${errorDetail(error)}`);
         }
     } finally {
         signal?.removeEventListener("abort", cancelListener);
+        completion?.close();
     }
+}
+
+export async function recoverComfyVideo(config: AiConfig, workflowId: string, job: { promptId: string; origin: string }) {
+    const comfyUrl = normalizeComfyUrl(config.baseUrl);
+    if (new URL(comfyUrl).origin !== job.origin) throw new Error("ComfyUI 服务地址已改变，无法在此服务找回原成片。");
+    const preset = await requireComfyWorkflowPreset(workflowId, "video");
+    const headers = bearerAuthHeaders(config.apiKey);
+    const history = (await axios.get<Record<string, { outputs?: Record<string, unknown> }>>(`${comfyUrl}/history/${encodeURIComponent(job.promptId)}`, { headers, timeout: 10000 })).data;
+    const outputs = history[job.promptId]?.outputs;
+    const preferred = findOutputFile(collectOutputFiles(outputs?.[preset.mapping.outputNodeId]), "video");
+    const fallback = preferred ?? findOutputFile(collectOutputFiles(outputs), "video");
+    if (!fallback) throw new Error("这次任务还未出片，或 ComfyUI 历史记录已清理。");
+    const query = new URLSearchParams({ filename: fallback.filename, subfolder: fallback.subfolder || "", type: fallback.type || "output" });
+    const viewUrl = `${comfyUrl}/view?${query.toString()}`;
+    const download = async (signal?: AbortSignal) => (await axios.get<Blob>(viewUrl, { headers, responseType: "blob", signal })).data;
+    return { playbackUrl: config.apiKey ? undefined : localMediaPlaybackUrl(viewUrl), download };
 }
 
 async function requireComfyWorkflowPreset(workflowId: string, capability: Exclude<ModelCapability, "text">): Promise<ComfyWorkflowPreset> {
@@ -243,6 +275,8 @@ function directSizeFromParams(params: Record<string, unknown>) {
     const rw = Number(ratio[1]);
     const rh = Number(ratio[2]);
     if (!rw || !rh) return null;
+    const exact = params.seconds !== undefined && videoPresetSize(requested, megapixels);
+    if (exact) return exact;
     const pixels = Number.isFinite(megapixels) && megapixels > 0 ? megapixels * 1_000_000 : 1_000_000;
     return {
         width: Math.ceil(Math.sqrt(pixels * (rw / rh)) / 32) * 32,
@@ -296,6 +330,10 @@ function prepareH3ReferenceUploads(workflow: ComfyWorkflow, references: Record<(
         for (const slot of slots[kind].slice(values.length)) {
             for (const binding of slot.inputs) delete workflow[binding.nodeId].inputs[binding.inputName];
             for (const loader of slot.loaders) unusedLoaders.add(loader.nodeId);
+            for (const bridgeId of slot.bridges) {
+                if (workflow[bridgeId].inputs["保存视频"] !== false) throw new Error(`未使用的合并节点 ${bridgeId} 启用了保存视频，无法安全裁剪。`);
+                unusedLoaders.add(bridgeId);
+            }
         }
         return values.map((value, index) => ({ kind, index, value, loaders: slots[kind][index].loaders }));
     });
@@ -367,12 +405,35 @@ function removeSlotNodesWithDependents(workflow: ComfyWorkflow, loaderIds: Set<s
     for (const nodeId of toRemove) removeNodeAndReferences(workflow, nodeId);
 }
 
+const inputCache = new Map<string, { name: string; subfolder?: string }>();
+const MAX_CACHE_BYTES = 16 * 1024 * 1024;
+
+async function inputFingerprint(blob: Blob) {
+    const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 async function uploadInput(value: Blob | string | ComfyMediaReference, kind: "image" | "video" | "audio", index: number, comfyUrl: string, headers: Record<string, string>, signal?: AbortSignal) {
     // Pass image blobs directly: converting large images to data: URLs exceeds the browser data-URL limit and
     // makes fetch fail with a misleading network error.
     const media = value instanceof Blob ? { url: "", blob: value, name: `reference_${index + 1}` } : typeof value === "string" ? { url: value, name: `reference_${index + 1}` } : value;
     const blob = await mediaBlob(media, `第 ${index + 1} 个${kindLabel(kind)}`, signal);
     const suffix = extensionFor(media.name, blob.type, kind === "image" ? ".png" : kind === "video" ? ".mp4" : ".wav");
+    const fingerprint = blob.size <= MAX_CACHE_BYTES && typeof crypto !== "undefined" && crypto.subtle && isLocalMediaTarget(comfyUrl)
+        ? await inputFingerprint(blob).catch(() => "") : "";
+    const cacheKey = fingerprint ? JSON.stringify([comfyUrl, kind, suffix, fingerprint]) : "";
+    const cached = cacheKey ? inputCache.get(cacheKey) : undefined;
+    if (cached) {
+        const query = new URLSearchParams({ filename: cached.name, subfolder: cached.subfolder || "", type: "input" });
+        try {
+            const remote = (await axios.get<Blob>(`${comfyUrl}/view?${query}`, { headers, signal, responseType: "blob", timeout: 5000 })).data;
+            // A path alone is not identity: the server's file could have been replaced since upload.
+            if (remote.size === blob.size && await inputFingerprint(remote) === fingerprint) return [cached.subfolder, cached.name].filter(Boolean).join("/");
+        } catch (error) {
+            if (signal?.aborted) throw error;
+        }
+        inputCache.delete(cacheKey);
+    }
     const form = new FormData();
     form.append("image", blob, `${createUniqueId(`canvas_${kind}_${index + 1}`)}${suffix}`);
     form.append("type", "input");
@@ -390,6 +451,10 @@ async function uploadInput(value: Blob | string | ComfyMediaReference, kind: "im
         throw new Error(`上传第 ${index + 1} 个${kindLabel(kind)}素材到 ComfyUI 失败：${errorDetail(error)}`);
     }
     if (!uploaded.name) throw new Error("ComfyUI 上传接口没有返回文件名");
+    if (cacheKey) {
+        if (inputCache.size >= 128) inputCache.delete(inputCache.keys().next().value!);
+        inputCache.set(cacheKey, { name: uploaded.name, subfolder: uploaded.subfolder });
+    }
     return [uploaded.subfolder, uploaded.name].filter(Boolean).join("/");
 }
 
@@ -407,17 +472,54 @@ async function mediaBlob(media: { url: string; blob?: Blob }, label: string, sig
     return response.blob();
 }
 
-async function waitForComfyOutput(comfyUrl: string, headers: Record<string, string>, promptId: string, outputNodeId: string, capability: Exclude<ModelCapability, "text">, signal?: AbortSignal) {
+function listenForComfyCompletion(comfyUrl: string, clientId: string) {
+    if (typeof window === "undefined" || typeof WebSocket === "undefined" || !isLocalMediaTarget(comfyUrl)) return undefined;
+    const url = new URL(`${comfyUrl}/ws`);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    url.searchParams.set("clientId", clientId);
+    let socket: WebSocket;
+    try { socket = new WebSocket(url); } catch { return undefined; }
+    const pending = new Set<string>();
+    let listener: { promptId: string; wake: () => void } | undefined;
+    socket.onmessage = (event) => {
+        if (typeof event.data !== "string") return;
+        try {
+            const { type, data } = JSON.parse(event.data);
+            const id = data?.prompt_id;
+            if (typeof id !== "string" || !(type === "execution_success" || (type === "executing" && data.node === null))) return;
+            if (listener?.promptId === id) listener.wake();
+            else if (pending.size < 32) pending.add(id);
+        } catch { /* HTTP polling remains authoritative. */ }
+    };
+    return {
+        subscribe(promptId: string, wake: () => void) {
+            if (pending.delete(promptId)) queueMicrotask(wake);
+            else listener = { promptId, wake };
+            return () => { if (listener?.wake === wake) listener = undefined; };
+        },
+        close() { socket.close(); },
+    };
+}
+
+async function waitForComfyOutput(comfyUrl: string, headers: Record<string, string>, promptId: string, outputNodeId: string, capability: Exclude<ModelCapability, "text">, signal?: AbortSignal, completion?: ReturnType<typeof listenForComfyCompletion>) {
     const startedAt = Date.now();
     const deadline = startedAt + 3_600_000;
+    const pollInterval = capability === "video" && localMediaPlaybackUrl(comfyUrl) ? 750 : 2500;
+    let lastQueueCheck = startedAt;
+    let consecutiveMissing = 0;
+    let historyFailures = 0;
     for (;;) {
         if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
         let history: Record<string, unknown>;
         try {
             history = (await axios.get<Record<string, unknown>>(`${comfyUrl}/history/${encodeURIComponent(promptId)}`, { headers, signal })).data;
+            historyFailures = 0;
         } catch (error) {
             if (signal?.aborted) throw error;
-            throw new Error(`查询 ComfyUI 任务进度失败：${errorDetail(error)}`);
+            consecutiveMissing = 0;
+            if (++historyFailures >= 3 || Date.now() >= deadline) throw new Error(`查询 ComfyUI 任务 ${promptId} 失败：${errorDetail(error)}`);
+            await delay(1000, signal);
+            continue;
         }
         const entry = history[promptId] as Record<string, unknown> | undefined;
         if (entry) {
@@ -444,23 +546,22 @@ async function waitForComfyOutput(comfyUrl: string, headers: Record<string, stri
         }
         // A task missing from both history and the queue will never appear (ComfyUI restarted or queue cleared).
         // Only judge loss when the queue format is recognizable; unknown formats keep waiting on history.
-        if (Date.now() - startedAt > 30_000) {
+        if (!entry && Date.now() - startedAt > 30_000 && Date.now() - lastQueueCheck >= 2500) {
+            lastQueueCheck = Date.now();
             try {
                 const queue = (await axios.get<{ queue_running?: unknown[]; queue_pending?: unknown[] }>(`${comfyUrl}/queue`, { headers, signal })).data;
-                const entries = [...(queue.queue_running || []), ...(queue.queue_pending || [])];
-                const recognized = entries.filter((item): item is unknown[] => Array.isArray(item) && item.length > 1);
-                const unknownFormat = entries.length > 0 && recognized.length === 0;
-                if (!unknownFormat) {
-                    const inQueue = recognized.some((item) => String(item[1]) === String(promptId));
-                    if (!inQueue) throw new Error("ComfyUI 任务已丢失（可能 ComfyUI 重启或队列被清空），请重新生成");
-                }
-            } catch (error) {
-                if (error instanceof Error && error.message.includes("任务已丢失")) throw error;
-                // A failed queue check is non-fatal; keep waiting on history.
+                const entries = Array.isArray(queue?.queue_running) && Array.isArray(queue?.queue_pending) ? [...queue.queue_running, ...queue.queue_pending] : null;
+                const missing = entries?.every((item) => Array.isArray(item) && item.length > 1 && String(item[1]) !== promptId);
+                consecutiveMissing = missing ? consecutiveMissing + 1 : 0;
+            } catch {
+                consecutiveMissing = 0;
             }
+            if (consecutiveMissing >= 3) throw new Error(`ComfyUI 未找到任务 ${promptId}，请先在 ComfyUI 历史中确认是否已出片。`);
+        } else if (entry) {
+            consecutiveMissing = 0;
         }
         if (Date.now() >= deadline) throw new Error("ComfyUI 工作流等待超时");
-        await delay(2500, signal);
+        await delay(pollInterval, signal, completion ? (wake) => completion.subscribe(promptId, wake) : undefined);
     }
 }
 
@@ -503,34 +604,47 @@ function historyError(messages: unknown[] | undefined) {
 
 async function cancelComfyPrompt(comfyUrl: string, headers: Record<string, string>, promptId: string) {
     try {
-        const response = await fetch(`${comfyUrl}/api/jobs/${encodeURIComponent(promptId)}/cancel`, { method: "POST", headers });
-        if (response.ok) return;
+        const response = await fetch(`${comfyUrl}/api/jobs/${encodeURIComponent(promptId)}/cancel`, { method: "POST", headers, signal: AbortSignal.timeout(5000) });
+        if (response.ok) return true;
     } catch {
         // Fall through to the standard ComfyUI queue endpoints.
     }
     try {
-        await fetch(`${comfyUrl}/queue`, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ delete: [promptId] }) });
-        const queueResponse = await fetch(`${comfyUrl}/queue`, { headers });
-        if (!queueResponse.ok) return;
-        const queue = (await queueResponse.json()) as { queue_running?: unknown[] };
-        const isRunning = (queue.queue_running || []).some((item) => Array.isArray(item) && String(item[1]) === String(promptId));
-        if (isRunning) await fetch(`${comfyUrl}/interrupt`, { method: "POST", headers });
+        const readQueue = async () => {
+            const result = await fetch(`${comfyUrl}/queue`, { headers, signal: AbortSignal.timeout(5000) });
+            if (!result.ok) return null;
+            const { queue_pending, queue_running } = await result.json();
+            if (!Array.isArray(queue_pending) || !Array.isArray(queue_running)) return null;
+            const jobs = [...queue_pending, ...queue_running];
+            if (!jobs.every((row) => Array.isArray(row) && row.length >= 2)) return null;
+            return { pending: queue_pending.some((row) => String(row[1]) === promptId), present: jobs.some((row) => String(row[1]) === promptId) };
+        };
+        if (!(await readQueue())?.pending) return false;
+        const deleted = await fetch(`${comfyUrl}/queue`, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ delete: [promptId] }), signal: AbortSignal.timeout(5000) });
+        return deleted.ok && (await readQueue())?.present === false;
+        // Never fall back to a global interrupt: the next user's job may start during the request.
     } catch {
         // Cancellation is best effort because ComfyUI variants expose different endpoints.
     }
+    return false;
 }
 
-function delay(ms: number, signal?: AbortSignal) {
+function delay(ms: number, signal?: AbortSignal, subscribe?: (wake: () => void) => () => void) {
     return new Promise<void>((resolve, reject) => {
         if (signal?.aborted) return reject(new DOMException("Aborted", "AbortError"));
         const onAbort = () => {
             clearTimeout(timer);
+            unsubscribe?.();
             reject(new DOMException("Aborted", "AbortError"));
         };
-        const timer = setTimeout(() => {
+        const done = () => {
+            clearTimeout(timer);
             signal?.removeEventListener("abort", onAbort);
+            unsubscribe?.();
             resolve();
-        }, ms);
+        };
+        const timer = setTimeout(done, ms);
+        const unsubscribe = subscribe?.(done);
         signal?.addEventListener("abort", onAbort, { once: true });
     });
 }

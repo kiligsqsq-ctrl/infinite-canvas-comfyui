@@ -6,6 +6,12 @@ localforage.config({
     storeName: "app_state",
 });
 
+export const primaryLocalForageStorage = {
+    getItem: (name: string) => localforage.getItem<string>(name),
+    setItem: (name: string, value: string) => localforage.setItem(name, value),
+    removeItem: (name: string) => localforage.removeItem(name),
+};
+
 export const localForageStorage: StateStorage = {
     getItem: async (name) => {
         if (typeof window === "undefined") return null;

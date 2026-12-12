@@ -1,8 +1,8 @@
-import { buildNodeGenerationContext, buildNodeGenerationInputs, type NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
+import { buildNodeGenerationContext, buildNodeGenerationInputs, type NodeGenerationContext, type NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
 import type { CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
 import i18n from "@/i18n";
 import { buildImageReferencePromptText, imageReferenceLabel } from "@/lib/image-reference-prompt";
-import { isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
+import { getH3PromptEnhancedReferences, isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import { buildGenerationConfig, getGenerationCount } from "@/lib/canvas/canvas-generation-helpers";
@@ -29,6 +29,7 @@ export type CanvasGenerationPreviewData = {
     outputDescription: string;
     workflow?: { name: string; outputNodeId: string; imageLimit: number; videoLimit: number; audioLimit: number };
     warnings: string[];
+    confirmedReferences?: NodeGenerationContext;
 };
 
 export async function buildCanvasGenerationPreview({
@@ -51,8 +52,8 @@ export async function buildCanvasGenerationPreview({
     const workflowId = resolveModelWorkflowId(config, generationConfig.model);
     const preset = workflowId ? await getComfyWorkflowPreset(workflowId) : null;
     const includeAllConnected = mode === "video" && Boolean(preset && isH3PromptEnhancedWorkflow(preset.workflow));
-    const context = buildNodeGenerationContext(nodeId, nodes, connections, prompt, includeAllConnected);
     const allInputs = buildNodeGenerationInputs(nodeId, nodes, connections);
+    const context = buildNodeGenerationContext(nodeId, nodes, connections, prompt, includeAllConnected, allInputs);
     const inputs = includeAllConnected ? allInputs : selectedInputs(sourceNode, prompt, allInputs);
     const ownImage: NodeGenerationInput[] =
         !includeAllConnected && sourceNode?.type === CanvasNodeType.Image && sourceNode.metadata?.content
@@ -97,6 +98,8 @@ export async function buildCanvasGenerationPreview({
           }
         : undefined;
     const warnings: string[] = [];
+    const mappingError = includeAllConnected && preset ? getH3PromptEnhancedReferences(preset.workflow).error : undefined;
+    if (mappingError) warnings.push(mappingError);
     if (workflowId && !preset) warnings.push(i18n.t("canvas.generationPreview.workflowMissing"));
     if (!finalPrompt.trim() && (mode === "text" || mode === "audio")) warnings.push(i18n.t("canvas.generationPreview.promptMissing"));
     if (workflow) {
@@ -116,6 +119,7 @@ export async function buildCanvasGenerationPreview({
         outputDescription: outputDescription(sourceNode, mode),
         workflow,
         warnings,
+        confirmedReferences: includeAllConnected ? context : undefined,
     };
 }
 
