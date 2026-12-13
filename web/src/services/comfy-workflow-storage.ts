@@ -1,37 +1,52 @@
 import localforage from "localforage";
 import { nanoid } from "nanoid";
 
-import { getH3PromptEnhancedSlotMapping } from "@/lib/canvas/comfy-h3-references";
+import { getH3PromptEnhancedSlotMapping, getH3PromptEnhancedReferences, isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
 import { findComfyFrameCountBinding, findComfyFrameRateBinding, findH3ImageSizeBindings } from "@/lib/canvas/comfy-workflow-bindings";
+import { guessMapping, validateWorkflowMapping, workflowBranch } from "@/lib/canvas/comfy-workflow-mapping";
 import type { ComfyWorkflow, ComfyWorkflowPreset } from "@/types/comfy-workflow";
 
 const store = localforage.createInstance({ name: "infinite-canvas", storeName: "comfy_workflows" });
 
 export async function saveComfyWorkflowPreset(input: Omit<ComfyWorkflowPreset, "id" | "updatedAt"> & { id?: string }) {
     const preset = withWorkflowBindings({ ...input, id: input.id || `workflow:${nanoid()}`, updatedAt: new Date().toISOString() });
+    const active = workflowBranch(preset.workflow, preset.mapping.outputNodeId);
+    validateWorkflowMapping(active, preset.mapping, preset.capability);
+    if (isH3PromptEnhancedWorkflow(active)) {
+        const { error } = getH3PromptEnhancedReferences(active);
+        if (error) throw new Error(error);
+    }
     await store.setItem(preset.id, preset);
     return preset;
 }
 
-export async function getComfyWorkflowPreset(id: string) {
+export async function getComfyWorkflowPreset(id: string, fullGraph = false) {
     const preset = await store.getItem<ComfyWorkflowPreset>(id);
-    return preset && withWorkflowBindings(preset);
+    return preset && withWorkflowBindings(preset, fullGraph);
 }
 
-function withWorkflowBindings(preset: ComfyWorkflowPreset): ComfyWorkflowPreset {
+function withWorkflowBindings(preset: ComfyWorkflowPreset, fullGraph = true): ComfyWorkflowPreset {
     const mapping = { ...preset.mapping };
-    const slots = getH3PromptEnhancedSlotMapping(preset.workflow);
+    const branch = workflowBranch(preset.workflow, mapping.outputNodeId);
+    const slots = getH3PromptEnhancedSlotMapping(branch);
     if (slots) Object.assign(mapping, slots);
+    // Repair a legacy guess only when it targets a wire, not a user-selected scalar.
+    for (const field of ["prompt", "resolution", "duration", "seed"] as const) {
+        const binding = mapping[field];
+        if (!binding || !Array.isArray(preset.workflow[binding.nodeId]?.inputs[binding.inputName])) continue;
+        const replacement = guessMapping(branch, preset.capability, mapping.outputNodeId)[field];
+        if (replacement) mapping[field] = replacement;
+    }
     if (preset.capability === "image" && (!mapping.width || !mapping.height)) {
-        const size = findH3ImageSizeBindings(preset.workflow);
+        const size = findH3ImageSizeBindings(branch);
         mapping.width ??= size?.width;
         mapping.height ??= size?.height;
     }
     if (preset.capability === "video" && !mapping.duration) {
-        mapping.duration = findComfyFrameCountBinding(preset.workflow);
-        if (mapping.duration) mapping.fps ??= findComfyFrameRateBinding(preset.workflow);
+        mapping.duration = findComfyFrameCountBinding(branch);
+        if (mapping.duration) mapping.fps ??= findComfyFrameRateBinding(branch);
     }
-    return { ...preset, mapping };
+    return { ...preset, workflow: fullGraph ? preset.workflow : branch, mapping };
 }
 
 export async function deleteComfyWorkflowPreset(id: string) {

@@ -1,3 +1,4 @@
+import { nanoid } from "nanoid";
 import { saveAs } from "file-saver";
 
 import { createZip, readZip } from "@/lib/zip";
@@ -42,20 +43,50 @@ export async function exportAssets(assets: Asset[], filename: string) {
     saveAs(zip, filename);
 }
 
-export async function readAssetPackage(file: File) {
+export async function readAssetPackage(file: File, existing: Asset[]) {
     const zip = await readZip(file);
     const assetFile = zip.get("assets.json");
     if (!assetFile) throw new Error("missing assets.json");
     const data = JSON.parse(await assetFile.text()) as AssetExportFile;
-    await Promise.all(
-        data.files.map(async (item) => {
-            const blob = zip.get(item.path);
-            if (!blob) return;
-            const typedBlob = blob.type ? blob : blob.slice(0, blob.size, item.mimeType);
-            await (item.storageKey.startsWith("image:") ? setImageBlob(item.storageKey, typedBlob) : setMediaBlob(item.storageKey, typedBlob));
-        }),
-    );
-    return data.assets;
+    if (data.app !== "infinite-canvas" || data.version !== 1 || !Array.isArray(data.assets) || !Array.isArray(data.files)) throw new Error("Invalid asset package");
+    const known = new Set(existing.flatMap(asset => [
+        "storageKey" in asset.data ? asset.data.storageKey : undefined, asset.metadata?.importedStorageKey,
+    ]));
+    const files = new Map(data.files.map(item => [item.storageKey, item]));
+    const selected = data.assets.filter(asset => {
+        if (!asset.data || !Array.isArray(asset.tags) || typeof asset.title !== "string") throw new Error("Invalid asset");
+        if (asset.kind === "text") {
+            if (typeof asset.data.content !== "string") throw new Error("Invalid text");
+            return true;
+        }
+        const key = asset.data.storageKey;
+        if (!key) {
+            if (asset.kind === "image" && asset.data.dataUrl?.startsWith("data:image/")) return true;
+            throw new Error("Missing asset key");
+        }
+        if (known.has(key)) return false;
+        const file = files.get(key);
+        if (!["image", "audio", "video"].includes(asset.kind) || !file || !file.bytes || zip.get(file.path)?.size !== file.bytes) throw new Error("Invalid asset file");
+        known.add(key);
+        return true;
+    });
+    // A package key is only a lookup key inside the ZIP, never a destination in the local library.
+    for (const asset of selected) {
+        if (asset.kind === "text" || !asset.data.storageKey) continue;
+        const original = asset.data.storageKey;
+        const item = files.get(original)!;
+        const blob = zip.get(item.path)!;
+        const typed = blob.slice(0, blob.size, item.mimeType);
+        const key = `${asset.kind}:${nanoid()}`;
+        const url = await (asset.kind === "image" ? setImageBlob(key, typed) : setMediaBlob(key, typed));
+        asset.metadata = { ...asset.metadata, importedStorageKey: original };
+        asset.data.storageKey = key;
+        if (asset.kind === "image") {
+            asset.data.dataUrl = url;
+            asset.coverUrl = url;
+        } else asset.data.url = url;
+    }
+    return { assets: selected, skipped: data.assets.length - selected.length };
 }
 
 function safeFileName(value: string) {

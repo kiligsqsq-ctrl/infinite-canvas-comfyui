@@ -7,7 +7,7 @@ import { getMediaBlob, uploadMediaFile, type UploadedFile } from "@/services/fil
 import { getImageBlob, imageToDataUrl } from "@/services/image-storage";
 import { boolConfig, buildSeedancePromptText, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedanceVideoReferenceError, SEEDANCE_REFERENCE_LIMITS } from "@/lib/seedance-video";
 import { buildApiUrl, channelRequiresApiKey, modelOptionName, resolveModelRequestConfig, resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
-import { runComfyWorkflow, type ComfyMediaReference, type ComfyVideoOutput } from "./comfy-workflow";
+import { runComfyWorkflow, type ComfyMediaReference, type ComfyVideoJob, type ComfyVideoOutput } from "./comfy-workflow";
 import { bearerAuthHeaders } from "./auth-headers";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
@@ -24,7 +24,7 @@ type SeedanceTask = {
     video_url?: string;
 };
 type ApiEnvelope<T> = T | { code?: number | string; data?: T | null; msg?: string; message?: string; error?: { message?: string } };
-type RequestOptions = { signal?: AbortSignal; onVideoOutput?: (output: ComfyVideoOutput) => void; onVideoJob?: (job: { promptId: string; origin: string }) => void; onCancelUnconfirmed?: (promptId: string) => void };
+type RequestOptions = { workflowUpdatedAt?: string; signal?: AbortSignal; onVideoOutput?: (output: ComfyVideoOutput) => void; onVideoJob?: (job: ComfyVideoJob) => void; onCancelUnconfirmed?: (promptId: string) => void };
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
 export type VideoGenerationResult = { blob?: Blob; url?: string; mimeType?: string };
@@ -152,6 +152,7 @@ async function createComfyVideoTask(config: AiConfig, model: string, workflowId:
         blob: await runComfyWorkflow({
             capability: "video",
             workflowId,
+            workflowUpdatedAt: options?.workflowUpdatedAt,
             config,
             prompt,
             images: refs,

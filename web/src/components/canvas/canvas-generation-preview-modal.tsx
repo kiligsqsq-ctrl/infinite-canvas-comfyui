@@ -27,7 +27,7 @@ export function CanvasGenerationPreviewModal({ data, onClose, onConfirm }: { dat
                 </>
             }
         >
-            <div className="space-y-4">
+            <div className="max-h-[70vh] space-y-4 overflow-y-auto pr-1">
                 {data.warnings.length ? <Alert type="warning" showIcon message={t("canvas.generationPreview.blocked")} description={data.warnings.join("；")} /> : <Alert type="success" showIcon message={t("canvas.generationPreview.ready")} />}
                 <div className="grid gap-3 rounded-lg border p-4 text-sm sm:grid-cols-2" style={{ borderColor: theme.node.stroke }}>
                     <Info label={t("canvas.generationPreview.model")} value={data.model} muted={theme.node.muted} />
@@ -87,6 +87,9 @@ function Info({ label, value, muted }: { label: string; value: string; muted: st
 }
 
 function ReferenceItem({ reference, border, fill }: { reference: CanvasGenerationPreviewReference; border: string; fill: string }) {
+    const { t } = useTranslation();
+    const route = reference.route;
+    const ids = (nodes: string[]) => nodes.map(id => `#${id}`).join(" / ");
     const Icon = reference.type === "image" ? ImageIcon : reference.type === "video" ? Video : reference.type === "audio" ? Music2 : FileText;
     return (
         <div className="flex min-w-0 items-center gap-3 rounded-lg border p-2" style={{ borderColor: border }}>
@@ -94,6 +97,16 @@ function ReferenceItem({ reference, border, fill }: { reference: CanvasGeneratio
             <div className="min-w-0 flex-1">
                 <div className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">{reference.label}</div>
                 <div className="truncate text-sm" title={reference.text || reference.title}>{reference.text || reference.title}</div>
+                {route ? (
+                    <div className="mt-1 break-words text-xs leading-5">
+                        <div>{t("canvas.generationPreview.loader")} {ids(route.loaders.map(loader => loader.nodeId))}</div>
+                        {route.bridgeIds.length ? <div>{t("canvas.generationPreview.bridge")} {ids(route.bridgeIds)}</div> : null}
+                        {route.targetIds.length ? <div>{t("canvas.generationPreview.receiver")} {ids(route.targetIds)}</div> : null}
+                        {route.kind === "video" && route.targetIds.length ? (
+                            <div>{t("canvas.generationPreview.soundtrack")} {ids(route.videoAudioIds) || t("canvas.generationPreview.notConnected")}</div>
+                        ) : null}
+                    </div>
+                ) : null}
             </div>
         </div>
     );

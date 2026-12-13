@@ -41,6 +41,8 @@ export default function AssetsPage() {
     const assetInputRef = useRef<HTMLInputElement>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const assets = useAssetStore((state) => state.assets);
+    const storageError = useAssetStore((state) => state.storageError);
+    const hydrated = useAssetStore((state) => state.hydrated);
     const addAsset = useAssetStore((state) => state.addAsset);
     const updateAsset = useAssetStore((state) => state.updateAsset);
     const removeAsset = useAssetStore((state) => state.removeAsset);
@@ -307,16 +309,9 @@ export default function AssetsPage() {
     const importAssetZip = async (file?: File) => {
         if (!file) return;
         try {
-            const importedAssets = await readAssetPackage(file);
-            const storageKeys = new Set(validAssets.map((asset) => ("storageKey" in asset.data ? asset.data.storageKey : undefined)).filter(Boolean));
+            const { assets: importedAssets, skipped } = await readAssetPackage(file, validAssets);
             let added = 0;
-            let skipped = 0;
             importedAssets.forEach((asset) => {
-                const key = "storageKey" in asset.data ? asset.data.storageKey : undefined;
-                if (key && storageKeys.has(key)) {
-                    skipped += 1;
-                    return;
-                }
                 const payload = { ...asset } as Record<string, unknown>;
                 delete payload.id;
                 delete payload.createdAt;
@@ -377,6 +372,9 @@ export default function AssetsPage() {
         setInsertTarget(null);
         navigate(`/canvas/${canvasId}?assetId=${assetId}`);
     };
+
+    if (storageError) return <p role="alert" className="p-6">{t("assets.storageError")}</p>;
+    if (!hydrated) return null;
 
     return (
         <div

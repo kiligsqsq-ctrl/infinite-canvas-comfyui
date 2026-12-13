@@ -5,6 +5,7 @@ import { Download, FileUp, Plus, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { nanoid } from "nanoid";
 
+import { validateCanvasImport } from "@/lib/canvas/validate-canvas-import";
 import { readZip } from "@/lib/zip";
 import { setMediaBlob } from "@/services/file-storage";
 import { setImageBlob } from "@/services/image-storage";
@@ -50,6 +51,7 @@ export default function CanvasPage() {
             const projectFile = zip.get("projects.json");
             if (!projectFile) throw new Error("missing projects.json");
             const data = JSON.parse(await projectFile.text()) as CanvasExportFile;
+            validateCanvasImport(data, zip);
             const restored = await Promise.all(data.projects.map(async ({ project, files }) => {
                 const keys = new Map<string, string>();
                 const remapKey = (old: string) => {

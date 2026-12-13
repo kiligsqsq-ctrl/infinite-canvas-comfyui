@@ -7,7 +7,7 @@ import { buildApiUrl, channelRequiresApiKey, resolveModelRequestConfig, resolveM
 import { runComfyWorkflow } from "./comfy-workflow";
 import { bearerAuthHeaders } from "./auth-headers";
 
-type RequestOptions = { signal?: AbortSignal };
+type RequestOptions = { signal?: AbortSignal; workflowUpdatedAt?: string };
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
 function aiApiUrl(config: AiConfig, path: string) {
@@ -34,6 +34,7 @@ export async function requestAudioGeneration(config: AiConfig, prompt: string, o
             return await runComfyWorkflow({
                 capability: "audio",
                 workflowId,
+                workflowUpdatedAt: options?.workflowUpdatedAt,
                 config: requestConfig,
                 prompt,
                 params: { voice: normalizeAudioVoiceValue(config.audioVoice), format, speed: normalizeAudioSpeedValue(config.audioSpeed), instructions: config.audioInstructions.trim() },

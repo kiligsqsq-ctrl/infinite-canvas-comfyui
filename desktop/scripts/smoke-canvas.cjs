@@ -46,7 +46,11 @@ async function run() {
                 verify((await scanCanvasRecycle("preview")).recycled === 1, "recycle");
                 await scanCanvasRecycle("restore");
                 verify(await (await media.getItem("audio:dead")).text() === "unused", "restore");
-                const preset = await saveComfyWorkflowPreset({capability:"video",workflow:{21:{class_type:"SaveVideo",inputs:{}}},mapping:{outputNodeId:"21"}});
+                const preset = await saveComfyWorkflowPreset({
+                    name: "Smoke test", capability: "video",
+                    workflow: { 1: { class_type: "Text", inputs: { text: "" } }, 21: { class_type: "SaveVideo", inputs: { video: ["1", 0] } } },
+                    mapping: { prompt: { nodeId: "1", inputName: "text" }, outputNodeId: "21", imageSlots: [], videoSlots: [], audioSlots: [] },
+                });
                 let frame;
                 const start = performance.now();
                 const video = await runComfyWorkflow({workflowId:preset.id, config:{baseUrl:location.origin,apiKey:""},capability:"video",prompt:"test",

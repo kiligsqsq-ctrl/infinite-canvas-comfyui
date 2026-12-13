@@ -5,6 +5,13 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Review the loader, processing, sampling and soundtrack IDs per reference in generation preview. Replacing an image or audio workflow must invalidate its old preview.
+- Import multiple outputs, cycles and mismatched audio. Confirm branch re-detection and validation before saving.
+- Exercise multi-node drag, Alt bypass, immediate undo/redo and window resize. Offscreen references must retain their labels and submission order.
+
+- Confirm the selected output branch, positive text, dimensions, duration, both H3 passes and preprocessing with Dasiwa, the semantic bridge and Exact Sigma. Check that invalid mappings are rejected.
+- Verify changed presets after preview, recovery after output changes, ambiguous outputs, invalid ZIPs, duplicate assets and storage read failures without overwriting old media.
+
 - Check desktop video fullscreen, keyboard isolation, in-place generation, failed saves, cancel/recovery, stale task retries, undo and historical settings. Verify persistence after holding a node through completion and switching canvases.
 - Check text mentions after moving or disconnecting inputs, backwards links, config inputs, channel switches, custom sizes, duration, output audio and reference limits against the submitted job.
 

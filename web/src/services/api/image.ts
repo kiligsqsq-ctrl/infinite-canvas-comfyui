@@ -95,7 +95,7 @@ type GeminiPayload = {
     promptFeedback?: { blockReason?: string };
 };
 type GeminiStreamState = { buffer: string; text: string; toolCalls: ResponseToolCall[]; error?: string };
-type RequestOptions = { signal?: AbortSignal };
+type RequestOptions = { signal?: AbortSignal; workflowUpdatedAt?: string };
 
 const QUALITY_BASE: Record<string, number> = {
     low: 1024,
@@ -726,6 +726,7 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
             const result = await runComfyWorkflow({
                 capability: "image",
                 workflowId,
+                workflowUpdatedAt: options?.workflowUpdatedAt,
                 config: requestConfig,
                 prompt: withSystemPrompt(requestConfig, prompt),
                 images: [],
@@ -797,6 +798,7 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
             const result = await runComfyWorkflow({
                 capability: "image",
                 workflowId,
+                workflowUpdatedAt: options?.workflowUpdatedAt,
                 config: requestConfig,
                 prompt: withSystemPrompt(requestConfig, requestPrompt),
                 images: refs,

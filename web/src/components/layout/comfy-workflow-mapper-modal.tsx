@@ -3,8 +3,7 @@ import { FileUp, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { getH3PromptEnhancedSlotMapping, isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
-import { findComfyFrameCountBinding, findComfyFrameRateBinding, findH3ImageSizeBindings } from "@/lib/canvas/comfy-workflow-bindings";
+import { diagnoseWorkflow, guessMapping, guessWorkflowCapability, isMiniMaxH3Workflow } from "@/lib/canvas/comfy-workflow-mapping";
 import { checkComfyWorkflowCompatibility, type ComfyWorkflowCompatibility } from "@/services/api/comfy-workflow";
 import { getComfyWorkflowPreset, parseComfyWorkflow, saveComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping } from "@/types/comfy-workflow";
@@ -59,9 +58,13 @@ export function ComfyWorkflowMapperModal({
         setCompatibility(null);
         setCompatibilityError("");
         setDetectedCapability(capability);
-        if (!workflowId) return () => void (active = false);
+        setAdvancedOpen(false);
+        if (!workflowId) {
+            setLoading(false);
+            return () => void (active = false);
+        }
         setLoading(true);
-        void getComfyWorkflowPreset(workflowId)
+        void getComfyWorkflowPreset(workflowId, true)
             .then((preset) => {
                 if (!active || !preset) return;
                 setName(preset.name);
@@ -70,12 +73,34 @@ export function ComfyWorkflowMapperModal({
                 setSourceFileName(preset.sourceFileName || "");
                 setDetectedCapability(preset.capability);
             })
+            .catch(() => {
+                if (active) message.error(t("config.workflowMapper.importFailed"));
+            })
             .finally(() => active && setLoading(false));
         return () => void (active = false);
-    }, [modelName, open, t, workflowId]);
+    }, [capability, message, modelName, open, t, workflowId]);
 
-    const bindingOptions = useMemo(() => buildBindingOptions(workflow), [workflow]);
+    const report = useMemo(() => workflow ? diagnoseWorkflow(workflow, mapping, detectedCapability) : null, [workflow, mapping, detectedCapability]);
+    const activeGraph = report?.active ?? null;
+    const bindingOptions = useMemo(() => buildBindingOptions(activeGraph), [activeGraph]);
     const nodeOptions = useMemo(() => buildNodeOptions(workflow), [workflow]);
+    const managedReferenceSlots = report?.managed;
+    const chooseOutput = (outputNodeId: string) => {
+        if (!workflow || outputNodeId === mapping.outputNodeId) return;
+        const apply = () => {
+            setMapping(guessMapping(workflow, detectedCapability, outputNodeId));
+            setCompatibility(null);
+            setCompatibilityError("");
+        };
+        if (!mapping.outputNodeId) return apply();
+        modal.confirm({
+            title: t("config.workflowMapper.switchOutput"),
+            content: t("config.workflowMapper.switchHint"),
+            okText: t("common.done"),
+            cancelText: t("common.cancel"),
+            onOk: apply,
+        });
+    };
     const describeBinding = (binding: ComfyInputBinding) => {
         const node = workflow?.[binding.nodeId];
         return `${binding.nodeId} · ${node?._meta?.title || node?.class_type || "Node"}${binding.inputName ? ` · ${binding.inputName}` : ""}`;
@@ -91,27 +116,15 @@ export function ComfyWorkflowMapperModal({
         [t("config.workflowMapper.outputNode"), mapping.outputNodeId ? { nodeId: mapping.outputNodeId, inputName: "" } : undefined],
     ];
     const miniMaxH3 = Boolean(workflow && isMiniMaxH3Workflow(workflow));
-    const managedReferenceSlots = Boolean(workflow && isH3PromptEnhancedWorkflow(workflow));
     const mappedFields = [mapping.prompt && t("config.workflowMapper.prompt"), mapping.duration && t("config.workflowMapper.duration"), mapping.ratio && t("config.workflowMapper.ratio"), mapping.resolution && t("config.workflowMapper.resolution"), mapping.seed && t("config.workflowMapper.seed"), mapping.outputNodeId && t("config.workflowMapper.outputNode")].filter(Boolean) as string[];
     const videoCapability = detectedCapability === "video";
     const mediaCapability = detectedCapability !== "audio";
     const hasDirectSize = Boolean(mapping.width && mapping.height);
     const missingFields = [!mapping.prompt && t("config.workflowMapper.prompt"), videoCapability && !mapping.duration && t("config.workflowMapper.duration"), videoCapability && !mapping.ratio && !hasDirectSize && t("config.workflowMapper.ratio"), mediaCapability && !mapping.resolution && !hasDirectSize && t("config.workflowMapper.resolution"), !mapping.outputNodeId && t("config.workflowMapper.outputNode")].filter(Boolean) as string[];
     const missingRequiredFields = [!mapping.prompt && t("config.workflowMapper.prompt"), !mapping.outputNodeId && t("config.workflowMapper.outputNode")].filter(Boolean) as string[];
-    // Six-item import checklist (structure borrowed from T8-penguin-canvas `buildComfyWorkflowImportChecklist`).
-    const importChecklist = workflow
-        ? [
-              { id: "api-format", level: "ok" as const, label: "API 格式工作流", detail: `${Object.keys(workflow).length} 个节点` },
-              { id: "prompt", level: mapping.prompt ? ("ok" as const) : ("warn" as const), label: "提示词输入", detail: mapping.prompt ? "已映射" : "未映射" },
-              { id: "size", level: mapping.ratio || mapping.resolution || hasDirectSize ? ("ok" as const) : ("info" as const), label: "尺寸 / 分辨率输入", detail: mapping.ratio || mapping.resolution || hasDirectSize ? "已映射" : "未映射" },
-              { id: "model", level: "info" as const, label: "模型加载器", detail: "由工作流内的加载器决定" },
-              { id: "output", level: mapping.outputNodeId ? ("ok" as const) : ("warn" as const), label: "结果输出节点", detail: mapping.outputNodeId ? "已选择" : "未选择" },
-          ]
-        : [];
-
     // Extra analysis (negative prompt / sampler / model loaders) shown for reference only, not part of the mapping.
-    const extraAnalysis = workflow
-        ? Object.entries(workflow).flatMap(([nodeId, node]) => {
+    const extraAnalysis = activeGraph
+        ? Object.entries(activeGraph).flatMap(([nodeId, node]) => {
               const classType = node.class_type || "";
               const title = node._meta?.title || "";
               const inputs = node.inputs || {};
@@ -136,9 +149,11 @@ export function ComfyWorkflowMapperModal({
             setWorkflow(parsed);
             setSourceFileName(file.name);
             setName(modelName || file.name.replace(/\.json$/i, ""));
-            setMapping(guessMapping(parsed, capability));
-            setDetectedCapability(guessWorkflowCapability(parsed));
-            setAdvancedOpen(false);
+            const detected = guessWorkflowCapability(parsed);
+            const guessed = guessMapping(parsed, detected);
+            setMapping(guessed);
+            setDetectedCapability(detected);
+            setAdvancedOpen(Boolean(diagnoseWorkflow(parsed, guessed, detected).errors.length));
             setCompatibility(null);
             setCompatibilityError("");
             message.success(t("config.workflowMapper.imported", { count: Object.keys(parsed).length }));
@@ -163,7 +178,7 @@ export function ComfyWorkflowMapperModal({
         setWorkflow(sample);
         setSourceFileName("sample-text-to-image.json");
         setName(t("config.workflowMapper.sampleName"));
-        setMapping(guessMapping(sample, capability));
+        setMapping(guessMapping(sample, "image"));
         setDetectedCapability(guessWorkflowCapability(sample));
         setAdvancedOpen(false);
         setCompatibility(null);
@@ -177,7 +192,7 @@ export function ComfyWorkflowMapperModal({
         setCompatibility(null);
         setCompatibilityError("");
         try {
-            setCompatibility(await checkComfyWorkflowCompatibility(baseUrl, apiKey, workflow));
+            setCompatibility(await checkComfyWorkflowCompatibility(baseUrl, apiKey, activeGraph ?? workflow));
         } catch (error) {
             setCompatibilityError(error instanceof Error ? error.message : t("config.workflowMapper.compatibilityFailed"));
         } finally {
@@ -209,6 +224,10 @@ export function ComfyWorkflowMapperModal({
 
     const save = async () => {
         if (!workflow) return message.error(t("config.workflowMapper.importFirst"));
+        if (report?.errors.length) {
+            setAdvancedOpen(true);
+            return message.error(report.errors[0]);
+        }
         if (missingRequiredFields.length) {
             setAdvancedOpen(true);
             return message.error(t("config.workflowMapper.missingRequired", { fields: missingRequiredFields.join(t("config.workflowMapper.separator")) }));
@@ -253,7 +272,7 @@ export function ComfyWorkflowMapperModal({
                     </Button>
                     <div className="flex gap-2">
                         <Button onClick={onClose}>{t("common.cancel")}</Button>
-                        <Button type="primary" loading={saving} onClick={() => void save()}>
+                        <Button type="primary" disabled={loading || !workflow || Boolean(report?.errors.length)} loading={saving} onClick={() => void save()}>
                             {t("common.save")}
                         </Button>
                     </div>
@@ -261,7 +280,7 @@ export function ComfyWorkflowMapperModal({
             }
         >
             <Spin spinning={loading}>
-                <div className="space-y-4">
+                <div className="max-h-[70vh] space-y-4 overflow-y-auto pr-1">
                     <Alert type="info" showIcon message={t("config.workflowMapper.noticeTitle")} description={t("config.workflowMapper.noticeDescription")} />
                     <div className="flex flex-wrap items-center gap-3 rounded-lg border border-stone-200 p-3 dark:border-stone-800">
                         <Button icon={<FileUp className="size-4" />} onClick={() => inputRef.current?.click()}>
@@ -280,8 +299,8 @@ export function ComfyWorkflowMapperModal({
                     {workflow ? (
                         <Alert
                             showIcon
-                            type={missingFields.length ? "warning" : "success"}
-                            message={t(miniMaxH3 ? "config.workflowMapper.miniMaxDetected" : "config.workflowMapper.mappingDetected")}
+                            type={report?.errors.length ? "error" : missingFields.length || report?.corrected ? "warning" : "success"}
+                            message={t(report?.errors.length ? "config.workflowMapper.invalid" : miniMaxH3 ? "config.workflowMapper.miniMaxDetected" : "config.workflowMapper.mappingDetected")}
                             description={
                                 <div className="space-y-1">
                                     <div>{t("config.workflowMapper.detectedCapability", { capability: t(`config.channelEditor.capabilities.${detectedCapability}`) })}</div>
@@ -297,15 +316,14 @@ export function ComfyWorkflowMapperModal({
                                                 </div>
                                             ))}
                                     </div>
-                                    <div className="space-y-1 pt-1 text-xs">
-                                        {importChecklist.map((item) => (
-                                            <div key={item.id} className="flex items-center gap-2">
-                                                <span className={item.level === "ok" ? "text-emerald-500" : item.level === "warn" ? "text-amber-500" : "text-stone-400"}>{item.level === "ok" ? "✓" : item.level === "warn" ? "!" : "·"}</span>
-                                                <span className="font-medium">{item.label}</span>
-                                                <span className="opacity-70">{item.detail}</span>
-                                            </div>
-                                        ))}
-                                    </div>
+                                    {report ? (
+                                        <div className="space-y-1 pt-1 text-xs">
+                                            <div>{t("config.workflowMapper.activeBranch", { count: Object.keys(report.active).length, ignored: report.ignored })}</div>
+                                            {report.corrected ? <div>{t("config.workflowMapper.audioCorrected")}</div> : null}
+                                            {report.errors.map(error => <div className="break-words font-semibold" key={error}>{error}</div>)}
+                                            {report.errors.length ? <button type="button" className="underline underline-offset-2" onClick={() => setAdvancedOpen(true)}>{t("config.workflowMapper.reviewMapping")}</button> : null}
+                                        </div>
+                                    ) : null}
                                     {extraAnalysis.length ? (
                                         <div className="space-y-0.5 pt-1 text-xs" style={{ opacity: 0.8 }}>
                                             {extraAnalysis.slice(0, 8).map((row) => (
@@ -362,6 +380,8 @@ export function ComfyWorkflowMapperModal({
                                                     <BindingField label={t("config.workflowMapper.duration")} value={mapping.duration} options={bindingOptions} onChange={(duration) => setMapping((current) => ({ ...current, duration }))} />
                                                     <BindingField label={t("config.workflowMapper.ratio")} value={mapping.ratio} options={bindingOptions} onChange={(ratio) => setMapping((current) => ({ ...current, ratio }))} />
                                                     <BindingField label={t("config.workflowMapper.resolution")} value={mapping.resolution} options={bindingOptions} onChange={(resolution) => setMapping((current) => ({ ...current, resolution }))} />
+                                                    <BindingField label={t("config.workflowMapper.width")} value={mapping.width} options={bindingOptions} onChange={(width) => setMapping((current) => ({ ...current, width }))} />
+                                                    <BindingField label={t("config.workflowMapper.height")} value={mapping.height} options={bindingOptions} onChange={(height) => setMapping((current) => ({ ...current, height }))} />
                                                     <BindingField label={t("config.workflowMapper.seed")} value={mapping.seed} options={bindingOptions} onChange={(seed) => setMapping((current) => ({ ...current, seed }))} />
                                                 </div>
                                                 {managedReferenceSlots ? (
@@ -375,10 +395,10 @@ export function ComfyWorkflowMapperModal({
                                                 )}
                                                 <label className="block">
                                                     <span className="mb-1 block text-sm font-medium">{t("config.workflowMapper.outputNode")} *</span>
-                                                    <Select className="w-full" showSearch optionFilterProp="label" value={mapping.outputNodeId || undefined} options={nodeOptions} placeholder={t("config.workflowMapper.selectNode")} onChange={(outputNodeId) => setMapping((current) => ({ ...current, outputNodeId }))} />
+                                                    <Select className="w-full" showSearch optionFilterProp="label" value={mapping.outputNodeId || undefined} options={nodeOptions} placeholder={t("config.workflowMapper.selectNode")} onChange={chooseOutput} />
                                                 </label>
                                                 <div className="flex flex-wrap gap-2">
-                                                    <Button size="small" onClick={() => { if (workflow) setMapping(guessMapping(workflow, capability)); }}>
+                                                    <Button size="small" onClick={() => { if (workflow) setMapping(guessMapping(workflow, detectedCapability, mapping.outputNodeId)); }}>
                                                         重置为自动映射
                                                     </Button>
                                                     {!managedReferenceSlots && (
@@ -446,140 +466,13 @@ function SlotEditor({ title, values, options, onChange }: { title: string; value
 function buildBindingOptions(workflow: ComfyWorkflow | null) {
     if (!workflow) return [];
     return Object.entries(workflow).flatMap(([nodeId, node]) =>
-        Object.keys(node.inputs).map((inputName) => ({ value: encodeBinding({ nodeId, inputName }), label: `${nodeId} · ${node._meta?.title || node.class_type || "Node"} · ${inputName}` })),
+        Object.keys(node.inputs).filter(key => ["string", "number"].includes(typeof node.inputs[key]) && !/api[_-]?key|password|secret|access[_-]?token/i.test(key)).map((inputName) => ({ value: encodeBinding({ nodeId, inputName }), label: `${nodeId} · ${node._meta?.title || node.class_type || "Node"} · ${inputName}` })),
     );
 }
 
 function buildNodeOptions(workflow: ComfyWorkflow | null) {
     if (!workflow) return [];
     return Object.entries(workflow).map(([nodeId, node]) => ({ value: nodeId, label: `${nodeId} · ${node._meta?.title || node.class_type || "Node"}` }));
-}
-
-function guessMapping(workflow: ComfyWorkflow, capability: WorkflowCapability): ComfyWorkflowMapping {
-    const bindings = Object.entries(workflow).flatMap(([nodeId, node]) => Object.keys(node.inputs).map((inputName) => ({ nodeId, inputName, node })));
-    const find = (pattern: RegExp) => bindings.find((item) => pattern.test(`${item.inputName} ${item.node.class_type || ""} ${item.node._meta?.title || ""}`));
-    const slots = (kind: "image" | "video" | "audio") =>
-        bindings
-            .filter((item) => {
-                if (typeof item.node.inputs[item.inputName] !== "string") return false;
-                const nodeLabel = `${item.node.class_type || ""} ${item.node._meta?.title || ""}`;
-                return new RegExp(`load.*${kind}`, "i").test(nodeLabel) || new RegExp(`(^|[_\\s])${kind}($|[_\\s])`, "i").test(item.inputName);
-            })
-            .map(({ nodeId, inputName }) => ({ nodeId, inputName }));
-    const output = Object.entries(workflow)
-        .reverse()
-        .find(([, node]) => /save|preview|combine|output/i.test(`${node.class_type || ""} ${node._meta?.title || ""}`));
-    const clean = (binding?: (typeof bindings)[number]) => (binding ? { nodeId: binding.nodeId, inputName: binding.inputName } : undefined);
-    const workflowNodeIds = Object.keys(workflow);
-    const h3Conditionings = Object.entries(workflow).filter(([, node]) => /minimax.*h3.*conditioning/i.test(`${node.class_type || ""} ${node._meta?.title || ""}`));
-    const h3Conditioning = h3Conditionings[0];
-    const h3Prompt = h3Conditioning ? findUpstreamScalarBinding(workflow, h3Conditioning[1].inputs.prompt, /primitive.*string|string.*multiline|text/i) : undefined;
-    const h3Duration = h3Conditioning ? findUpstreamScalarBinding(workflow, h3Conditioning[1].inputs.length, /primitive.*(float|int|number)|duration|seconds/i) : undefined;
-    // Two-pass H3 workflows may attach different slot counts to the 1st/2nd pass conditioning nodes;
-    // merge every conditioning so 9 images / 3 videos / 3 audios are all mapped.
-    const h3Slots = (pattern: RegExp, kind: "image" | "video" | "audio") => {
-        const byIndex = new Map<number, ComfyInputBinding>();
-        for (const [, node] of h3Conditionings) {
-            for (const binding of linkedLoaderBindings(workflow, node, pattern, kind)) {
-                if (!byIndex.has(binding.index)) byIndex.set(binding.index, { nodeId: binding.nodeId, inputName: binding.inputName });
-            }
-        }
-        return [...byIndex.entries()].sort(([left], [right]) => left - right).map(([, binding]) => binding);
-    };
-    const h3ImageSlots = h3Slots(/^ref_images\.ref_image_(\d+)$/, "image");
-    const h3VideoSlots = h3Slots(/^ref_videos\.ref_video_(\d+)$/, "video");
-    const h3AudioSlots = h3Slots(/^ref_audios\.ref_audio_(\d+)$/, "audio");
-    const ratioBinding = clean(find(/aspect[_\s-]*ratio|(^|[_\s])ratio($|[_\s])/i));
-    // Resolution must match a real resolution selector input, never an upscale/resize node's target.
-    // (H3 two-pass workflows contain a latent upscale node with a `target_megapixels` input that used to win.)
-    const isUpscaleNode = (node: ComfyWorkflow[string]) => /upscale|resize|enlarge|super[\s-]*resolution/i.test(`${node.class_type || ""} ${node._meta?.title || ""}`);
-    const findResolutionInput = () => {
-        const exact = bindings.find((item) => /^megapixels?$/i.test(item.inputName) && !isUpscaleNode(item.node));
-        if (exact) return exact;
-        const named = bindings.find((item) => /(^|[_\\s])resolution($|[_\\s])/i.test(item.inputName) && !/aspect[_\s-]*ratio/i.test(item.inputName) && !isUpscaleNode(item.node));
-        if (named) return named;
-        return bindings.find((item) => /megapixels?/i.test(item.inputName) && !isUpscaleNode(item.node));
-    };
-    let resolutionBinding = clean(findResolutionInput());
-    if (resolutionBinding && ratioBinding && resolutionBinding.nodeId === ratioBinding.nodeId && resolutionBinding.inputName === ratioBinding.inputName) {
-        resolutionBinding = clean(findResolutionInput());
-    }
-    // Direct width/height inputs used by standard Flux/SDXL/Wan/ImageToVideo workflows (no resolution-selector node).
-    const sizeNodePattern = /latent|empty|video|hunyuan|sd3|sdxl/i;
-    const findSizeInput = (name: "width" | "height") =>
-        bindings.find((item) => new RegExp(`^${name}$`, "i").test(item.inputName) && typeof item.node.inputs[item.inputName] === "number" && !isUpscaleNode(item.node) && sizeNodePattern.test(item.node.class_type || ""));
-    const h3ImageSize = capability === "image" ? findH3ImageSizeBindings(workflow) : undefined;
-    return {
-        prompt: h3Prompt || clean(find(/(^|[_\s])(prompt|text|positive)($|[_\s])/i)),
-        duration: h3Duration || (capability === "video" ? findComfyFrameCountBinding(workflow) : undefined) || clean(find(/(^|[_\s])(duration|seconds|length)($|[_\s])/i)),
-        ratio: ratioBinding,
-        resolution: resolutionBinding,
-        seed: clean(find(/seed/i)),
-        width: h3ImageSize?.width || clean(findSizeInput("width")),
-        height: h3ImageSize?.height || clean(findSizeInput("height")),
-        fps: findComfyFrameRateBinding(workflow),
-        imageSlots: h3ImageSlots.length ? h3ImageSlots : slots("image"),
-        videoSlots: h3VideoSlots.length ? h3VideoSlots : slots("video"),
-        audioSlots: h3AudioSlots.length ? h3AudioSlots : slots("audio"),
-        ...getH3PromptEnhancedSlotMapping(workflow),
-        outputNodeId: output?.[0] || (capability === "image" ? workflowNodeIds[workflowNodeIds.length - 1] || "" : ""),
-    };
-}
-
-function isMiniMaxH3Workflow(workflow: ComfyWorkflow) {
-    return Object.values(workflow).some((node) => /minimax.*h3/i.test(`${node.class_type || ""} ${node._meta?.title || ""}`));
-}
-
-// Detect whether an uploaded API workflow produces videos, audio or images.
-// Decides from the save/output nodes: an image workflow may still contain video-model nodes (e.g. H3 image editing).
-function guessWorkflowCapability(workflow: ComfyWorkflow): WorkflowCapability {
-    const nodes = Object.values(workflow);
-    const has = (pattern: RegExp) => nodes.some((node) => pattern.test(`${node.class_type || ""} ${node._meta?.title || ""}`));
-    if (has(/save.*video|vhs.*video|video.*combine|savemp4/i)) return "video";
-    if (has(/save.*audio|preview.*audio|audio.*save/i)) return "audio";
-    if (has(/save.*image|preview.*image|saveimage/i)) return "image";
-    // Only fall back to the model family when no output node was recognized.
-    if (has(/minimax.*h3|h3.*minimax/i)) return "video";
-    return "image";
-}
-
-function findUpstreamScalarBinding(workflow: ComfyWorkflow, input: unknown, nodePattern: RegExp, visited = new Set<string>()): ComfyInputBinding | undefined {
-    if (!isWorkflowLink(input)) return undefined;
-    const nodeId = String(input[0]);
-    if (visited.has(nodeId)) return undefined;
-    visited.add(nodeId);
-    const node = workflow[nodeId];
-    if (!node) return undefined;
-    const label = `${node.class_type || ""} ${node._meta?.title || ""}`;
-    if (nodePattern.test(label)) {
-        const direct = Object.entries(node.inputs).find(([inputName, value]) => !isWorkflowLink(value) && /^(value|text|prompt|seconds|duration)$/i.test(inputName));
-        if (direct) return { nodeId, inputName: direct[0] };
-    }
-    for (const value of Object.values(node.inputs)) {
-        const binding = findUpstreamScalarBinding(workflow, value, nodePattern, visited);
-        if (binding) return binding;
-    }
-    return undefined;
-}
-
-function linkedLoaderBindings(workflow: ComfyWorkflow, conditioning: ComfyWorkflow[string], pattern: RegExp, kind: "image" | "video" | "audio") {
-    return Object.entries(conditioning.inputs)
-        .map(([inputName, value]) => ({ match: inputName.match(pattern), value }))
-        .filter((item): item is { match: RegExpMatchArray; value: unknown } => Boolean(item.match))
-        .sort((a, b) => Number(a.match[1]) - Number(b.match[1]))
-        .map(({ match, value }) => {
-            if (!isWorkflowLink(value)) return undefined;
-            const nodeId = String(value[0]);
-            const node = workflow[nodeId];
-            if (!node) return undefined;
-            const inputName = Object.keys(node.inputs).find((name) => name.toLowerCase() === kind) || Object.keys(node.inputs).find((name) => new RegExp(kind, "i").test(name));
-            return inputName ? { nodeId, inputName, index: Number(match[1]) } : undefined;
-        })
-        .filter((binding): binding is ComfyInputBinding & { index: number } => Boolean(binding));
-}
-
-function isWorkflowLink(value: unknown): value is [string | number, number] {
-    return Array.isArray(value) && value.length === 2 && (typeof value[0] === "string" || typeof value[0] === "number") && typeof value[1] === "number";
 }
 
 function encodeBinding(binding: ComfyInputBinding) {

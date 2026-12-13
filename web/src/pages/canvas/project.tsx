@@ -4,27 +4,23 @@ import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Group, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 import { useTranslation } from "react-i18next";
-
-import { requestEdit, requestGeneration, requestImageQuestion } from "@/services/api/image";
-import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
-import { requestVideoGeneration, storeGeneratedVideo, videoInputWarnings } from "@/services/api/video";
-import { clearFailedVideoDelivery, applyDeliveredVideo, createVideoDelivery, deliverVideoNodes, generationWriters, registerVideoDeliveryWriter, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
-import { beginVideoNode, restoreVideoVersion, writesVideoInPlace } from "@/lib/canvas/video-node-result";
-import { defaultConfig, resolveModelWorkflowId, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
-import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
+import { requestEdit } from "@/services/api/image";
+import { clearFailedVideoDelivery, generationWriters, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
+import { restoreVideoVersion } from "@/lib/canvas/video-node-result";
+import { defaultConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { uploadImage } from "@/services/image-storage";
 import { uploadMediaFile } from "@/services/file-storage";
 import { nanoid } from "nanoid";
 import { getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
 import { assetContentHash, hashBlob } from "@/lib/file-hash";
-import { canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
+import { canvasThemes } from "@/lib/canvas-theme";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { cropDataUrl, splitDataUrl, upscaleDataUrl } from "@/lib/canvas/canvas-image-data";
 import { analyzeCanvas, fixCanvasDiagnostics, type CanvasDiagnostic } from "@/lib/canvas/canvas-diagnostics";
 import { loadCanvasShortcuts, matchesShortcut, type CanvasShortcutMap } from "@/lib/canvas/canvas-shortcuts";
 import { resolveCanvasPerformanceDecision } from "@/lib/canvas/canvas-performance";
-import { fitNodeSize, nodeSizeFromRatio } from "@/lib/canvas/canvas-node-size";
+import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
 import { App, Button, Modal } from "antd";
 import { NODE_DEFAULT_SIZE, getNodeSpec } from "@/constant/canvas";
 import { ActiveConnectionPath, ConnectionPath } from "@/components/canvas/canvas-connections";
@@ -42,67 +38,35 @@ import { CanvasNodeCropDialog, type CanvasImageCropRect } from "@/components/can
 import { CanvasNodeMaskEditDialog, type CanvasImageMaskEditPayload } from "@/components/canvas/canvas-node-mask-edit-dialog";
 import { CanvasNodeSplitDialog, type CanvasImageSplitParams } from "@/components/canvas/canvas-node-split-dialog";
 import { CanvasNodeUpscaleDialog, type CanvasImageUpscaleParams } from "@/components/canvas/canvas-node-upscale-dialog";
-import { buildNodeGenerationContext, buildNodeGenerationInputs, buildNodeResponseMessages, equalGenerationReferences, hydrateNodeGenerationContext, shouldIncludeAllVideoReferences, type NodeGenerationContext, type NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
+import { createCanvasRenderIndex } from "@/lib/canvas/canvas-render-index";
 import { CanvasNodeHoverToolbar, CanvasNodeInfoModal } from "@/components/canvas/canvas-node-hover-toolbar";
 import { InfiniteCanvas } from "@/components/canvas/infinite-canvas";
 import { Minimap } from "@/components/canvas/canvas-mini-map";
 import { CanvasNode } from "@/components/canvas/canvas-node";
-import { CanvasNodePromptPanel, type CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
+import { CanvasNodePromptPanel } from "@/components/canvas/canvas-node-prompt-panel";
 import { CanvasToolbar } from "@/components/canvas/canvas-toolbar";
 import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
 import { CanvasSidePanel } from "@/components/canvas/canvas-side-panel";
 import { CanvasZoomControls } from "@/components/canvas/canvas-zoom-controls";
 import { useCanvasOps } from "@/pages/canvas/hooks/use-canvas-ops";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
-import { forgetGenerationStop, registerGenerationStop, stopRegisteredGeneration, useGenerationTaskStore } from "@/stores/use-generation-task-store";
+import { useGenerationTaskStore } from "@/stores/use-generation-task-store";
 import { usePluginHost } from "@/pages/canvas/hooks/use-plugin-host";
-import { buildNodeMentionReferences, buildReferenceConnectionLabels, getGenerationResourceNodes, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
-import { buildCanvasGenerationPreview, type CanvasGenerationPreviewData } from "@/lib/canvas/canvas-generation-preview";
-import { applyNodeConfigPatch, audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
-import { findContainingGroupId, findGroupDropTarget, getConnectionTargetAnchor, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
-import {
-    audioExtension,
-    buildAngleLabel,
-    buildAnglePrompt,
-    buildGenerationConfig,
-    findRetrySourceNode,
-    generationReferenceUrls,
-    getGenerationCount,
-    getInputSummary,
-    hydrateAssistantImages,
-    hydrateCanvasImages,
-    imageExtension,
-    isAudioFile,
-    isGenerationCanceled,
-    resetInterruptedGeneration,
-    resolveMetadataReferences,
-    sourceNodeReferenceImages,
-} from "@/lib/canvas/canvas-generation-helpers";
+import { applyNodeConfigPatch, audioMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
+import { findGroupDropTarget, findConnectionDropTarget, isConnectionKindCompatible, normalizeConnection } from "@/lib/canvas/canvas-node-geometry";
+import { dragOffset, finishDraggedNodes, moveDraggedNodes, startNodeDrag } from "@/lib/canvas/canvas-node-drag";
+import { audioExtension, buildAngleLabel, buildAnglePrompt, buildGenerationConfig, getGenerationCount, getInputSummary, imageExtension, isAudioFile, isGenerationCanceled } from "@/lib/canvas/canvas-generation-helpers";
 import { getNodeDefinition, isBuiltinNodeType as isBuiltinType, useNodeRegistryVersion } from "@/lib/canvas/node-registry";
 import { registerBuiltinNodes } from "@/components/canvas/nodes/builtin-nodes";
 import { CanvasPluginManagerModal } from "@/components/canvas/canvas-plugin-manager-modal";
 import { CanvasRefreshShell } from "@/components/canvas/canvas-refresh-shell";
 import { CanvasTopBar } from "@/components/canvas/canvas-top-bar";
 import { ConnectionCreateMenu, NodeCreateMenu, type CanvasUploadKind, type PendingConnectionCreate } from "@/components/canvas/canvas-create-menus";
-import {
-    CanvasNodeType,
-    type CanvasAssistantImage,
-    type CanvasAssistantSession,
-    type CanvasConnection,
-    type CanvasNodeData,
-    type CanvasNodeHistoryItem,
-    type CanvasNodeImage,
-    type CanvasNodeMetadata,
-    type CanvasNodeTypeId,
-    type ConnectionHandle,
-    type ContextMenuState,
-    type Position,
-    type SelectionBox,
-    type ViewportTransform,
-} from "@/types/canvas";
-import type { ReferenceImage } from "@/types/image";
-import type { ReferenceAudio } from "@/types/media";
+import { CanvasNodeType, type CanvasAssistantImage, type CanvasConnection, type CanvasNodeData, type CanvasNodeHistoryItem, type CanvasNodeTypeId, type ConnectionHandle, type Position, type SelectionBox } from "@/types/canvas";
+import { useCanvasDocument } from "./hooks/use-canvas-document";
+import { activeGenerationIds, useCanvasGeneration, type CanvasGenerationTerminalStatus } from "./hooks/use-canvas-generation";
 
 // Register built-in nodes in the shared registry once when the module loads.
 registerBuiltinNodes();
@@ -110,33 +74,6 @@ registerBuiltinNodes();
 type CanvasClipboard = {
     nodes: CanvasNodeData[];
     connections: CanvasConnection[];
-};
-
-type ConnectionDropTarget = {
-    nodeId: string | null;
-    isNearNode: boolean;
-};
-
-type CanvasHistoryEntry = Pick<CanvasClipboard, "nodes" | "connections"> & {
-    chatSessions: CanvasAssistantSession[];
-    activeChatId: string | null;
-    backgroundMode: CanvasBackgroundMode;
-    showImageInfo: boolean;
-};
-
-type CanvasGenerationRequest = {
-    targetNodeId: string;
-    originNodeId: string;
-    runningNodeId: string;
-    controller: AbortController;
-};
-
-type CanvasGenerationTerminalStatus = "completed" | "failed";
-
-type CanvasGenerationPreviewRequest = {
-    nodeId: string;
-    mode: CanvasNodeGenerationMode;
-    prompt: string;
 };
 
 const VIDEO_NODE_MAX_WIDTH = 420;
@@ -148,25 +85,10 @@ function remapCopiedPromptReferences(metadata: CanvasNodeData["metadata"], idMap
 const VIDEO_NODE_MAX_HEIGHT = 420;
 // Stable empty reference array prevents `... || []` from invalidating CanvasNode's React.memo on every render.
 const EMPTY_REFERENCES: CanvasResourceReference[] = [];
-const CONNECTION_HANDLE_HIT_RADIUS = 40;
-const CONNECTION_NODE_HIT_PADDING = 32;
 const NODE_STATUS_IDLE = "idle" as const;
 const NODE_STATUS_LOADING = "loading" as const;
 const NODE_STATUS_SUCCESS = "success" as const;
 const NODE_STATUS_ERROR = "error" as const;
-
-function activeGenerationIds(projectId: string, tasks = useGenerationTaskStore.getState().tasks) {
-    return new Set(tasks.filter((task) => task.projectId === projectId && (task.status === "queued" || task.status === "running"))
-        .flatMap((task) => [task.runningNodeId, task.resultNodeId]));
-}
-
-function generationModeForNode(node?: CanvasNodeData): CanvasNodeGenerationMode {
-    if (node?.metadata?.generationMode) return node.metadata.generationMode;
-    if (node?.type === CanvasNodeType.Video) return "video";
-    if (node?.type === CanvasNodeType.Audio) return "audio";
-    if (node?.type === CanvasNodeType.Text) return "text";
-    return "image";
-}
 
 export default function CanvasPage() {
     const [mounted, setMounted] = useState(false);
@@ -181,33 +103,8 @@ export default function CanvasPage() {
     return <InfiniteCanvasPage key={id} projectId={id} />;
 }
 
-// Port-kind compatibility, adapted from T8-penguin-canvas `portTypes`: media sources must feed a compatible target.
-const CONNECTION_SOURCE_KINDS: Record<string, "image" | "video" | "audio" | "text"> = {
-    [CanvasNodeType.Image]: "image",
-    [CanvasNodeType.Video]: "video",
-    [CanvasNodeType.Audio]: "audio",
-    [CanvasNodeType.Text]: "text",
-};
-const CONNECTION_ACCEPTED_KINDS: Record<string, ReadonlyArray<"image" | "video" | "audio" | "text">> = {
-    [CanvasNodeType.Image]: ["image", "text"],
-    [CanvasNodeType.Video]: ["image", "video", "audio", "text"],
-    [CanvasNodeType.Audio]: ["audio", "text"],
-    // Text generation also accepts images as vision input (LLM image questions).
-    [CanvasNodeType.Text]: ["text", "image"],
-    [CanvasNodeType.Config]: ["image", "video", "audio", "text"],
-};
-
-function isConnectionKindCompatible(fromNode?: CanvasNodeData, toNode?: CanvasNodeData) {
-    if (!fromNode || !toNode) return true;
-    const accepted = CONNECTION_ACCEPTED_KINDS[String(toNode.type)];
-    const sourceKind = CONNECTION_SOURCE_KINDS[String(fromNode.type)];
-    // Unknown/plugin nodes and groups are not restricted.
-    if (!accepted || !sourceKind) return true;
-    return accepted.includes(sourceKind);
-}
-
 function InfiniteCanvasPage({ projectId }: { projectId: string }) {
-    const { message, modal } = App.useApp();
+    const { message } = App.useApp();
     const { t } = useTranslation();
     // Subscribe to the registry version so plugin registration changes rerender the canvas.
     const nodeRegistryVersion = useNodeRegistryVersion((state) => state.version);
@@ -220,62 +117,31 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const relinkTargetRef = useRef<MissingCanvasMedia | null>(null);
     const uploadTargetRef = useRef<{ position?: Position; kind?: CanvasUploadKind } | null>(null);
     const clipboardRef = useRef<CanvasClipboard | null>(null);
-    const historyRef = useRef<{ past: CanvasHistoryEntry[]; future: CanvasHistoryEntry[] }>({ past: [], future: [] });
-    const lastHistoryRef = useRef<CanvasHistoryEntry | null>(null);
-    const historyCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const viewportSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const applyingHistoryRef = useRef(false);
-    const historyPausedRef = useRef(false);
-    const didInitialCenterRef = useRef(false);
     const rafRef = useRef<number | null>(null);
     const nodeDraggingRef = useRef(false);
-    const dragRef = useRef<{
-        isDraggingNode: boolean;
-        hasMoved: boolean;
-        startX: number;
-        startY: number;
-        startK: number;
-        initialSelectedNodes: { id: string; x: number; y: number }[];
-    }>({
-        isDraggingNode: false,
-        hasMoved: false,
-        startX: 0,
-        startY: 0,
-        startK: 1,
-        initialSelectedNodes: [],
-    });
+    const dragRef = useRef<ReturnType<typeof startNodeDrag> | null>(null);
+    useEffect(() => () => {
+        if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    }, []);
 
     const config = useConfigStore((state) => state.config);
     const effectiveConfig = useEffectiveConfig();
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
     const addAsset = useAssetStore((state) => state.addAsset);
-    const hydrated = useCanvasStore((state) => state.hydrated);
     const createProject = useCanvasStore((state) => state.createProject);
-    const openProject = useCanvasStore((state) => state.openProject);
-    const updateProject = useCanvasStore((state) => state.updateProject);
     const renameProject = useCanvasStore((state) => state.renameProject);
     const deleteProjects = useCanvasStore((state) => state.deleteProjects);
-    const beginGenerationTask = useGenerationTaskStore((state) => state.beginTask);
-    const setGenerationTaskStatus = useGenerationTaskStore((state) => state.setTaskStatus);
     const currentProject = useCanvasStore((state) => state.projects.find((project) => project.id === projectId));
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    const [nodes, setNodes] = useState<CanvasNodeData[]>([]);
-    const [connections, setConnections] = useState<CanvasConnection[]>([]);
-    const [chatSessions, setChatSessions] = useState<CanvasAssistantSession[]>([]);
-    const [activeChatId, setActiveChatId] = useState<string | null>(null);
-    const [viewport, setViewport] = useState<ViewportTransform>({ x: 0, y: 0, k: 1 });
     const [canvasTool, setCanvasTool] = useState<"select" | "pan">("select");
     const [size, setSize] = useState({ width: 1200, height: 720 });
-    const [selectedNodeIds, setSelectedNodeIds] = useState<Set<string>>(new Set());
-    const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
     const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
     const [connectingParams, setConnectingParams] = useState<ConnectionHandle | null>(null);
     const [connectionTargetNodeId, setConnectionTargetNodeId] = useState<string | null>(null);
     const [pendingConnectionCreate, setPendingConnectionCreate] = useState<PendingConnectionCreate | null>(null);
     const [mouseWorld, setMouseWorld] = useState<Position>({ x: 0, y: 0 });
     const [selectionBox, setSelectionBox] = useState<SelectionBox | null>(null);
-    const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
     const [nodeCreatePosition, setNodeCreatePosition] = useState<Position | null>(null);
     const [alignmentGuides, setAlignmentGuides] = useState<{ x: number[]; y: number[] }>({ x: [], y: [] });
     const [historyNodeId, setHistoryNodeId] = useState<string | null>(null);
@@ -288,17 +154,10 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     useEffect(() => {
         canvasShortcutsRef.current = canvasShortcuts;
     }, [canvasShortcuts]);
-    const [runningNodeId, setRunningNodeId] = useState<string | null>(null);
     const [isMiniMapOpen, setIsMiniMapOpen] = useState(false);
-    const [backgroundMode, setBackgroundMode] = useState<CanvasBackgroundMode>("lines");
-    const [showImageInfo, setShowImageInfo] = useState(false);
     const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [missingMediaOpen, setMissingMediaOpen] = useState(false);
-    const [projectLoaded, setProjectLoaded] = useState(false);
-    useLayoutEffect(() => {
-        if (projectLoaded) return registerVideoDeliveryWriter(projectId, setNodes, setConnections);
-    }, [projectId, projectLoaded]);
     const [toolbarNodeId, setToolbarNodeId] = useState<string | null>(null);
     const [nodeImageSettingsOpen, setNodeImageSettingsOpen] = useState(false);
     const [dialogNodeId, setDialogNodeId] = useState<string | null>(null);
@@ -312,275 +171,58 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const [upscaleNodeId, setUpscaleNodeId] = useState<string | null>(null);
     const [angleNodeId, setAngleNodeId] = useState<string | null>(null);
     const [previewNodeId, setPreviewNodeId] = useState<string | null>(null);
-    const [generationPreview, setGenerationPreview] = useState<CanvasGenerationPreviewData | null>(null);
-    const [generationPreviewRequest, setGenerationPreviewRequest] = useState<CanvasGenerationPreviewRequest | null>(null);
     const [titleEditing, setTitleEditing] = useState(false);
     const [titleDraft, setTitleDraft] = useState("");
-    const [historyState, setHistoryState] = useState({ canUndo: false, canRedo: false });
     const [expandedImageNodeId, setExpandedImageNodeId] = useState<string | null>(null);
     const [isNodeDragging, setIsNodeDragging] = useState(false);
     const [isNodeResizing, setIsNodeResizing] = useState(false);
     const [dropTargetGroupId, setDropTargetGroupId] = useState<string | null>(null);
 
-    const nodesRef = useRef(nodes);
-    const connectionsRef = useRef(connections);
-    const selectedNodeIdsRef = useRef(selectedNodeIds);
-    const viewportRef = useRef(viewport);
     const focusAnimRef = useRef<number | null>(null);
-    const generateNodeRef = useRef<((nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => Promise<void>) | null>(null);
     const connectingParamsRef = useRef(connectingParams);
     const connectionTargetNodeIdRef = useRef(connectionTargetNodeId);
     const selectionBoxRef = useRef(selectionBox);
     const pendingConnectionCreateRef = useRef(pendingConnectionCreate);
-    const generationRequestsRef = useRef(new Map<string, CanvasGenerationRequest>());
-    const generationTaskIdsRef = useRef(new Map<AbortController, string>());
-
-    const createHistoryEntry = useCallback(
-        (): CanvasHistoryEntry => ({
-            nodes: nodesRef.current,
-            connections: connectionsRef.current,
-            chatSessions,
-            activeChatId,
-            backgroundMode,
-            showImageInfo,
-        }),
-        [activeChatId, backgroundMode, chatSessions, showImageInfo],
-    );
-
-
-    const startGenerationRequest = useCallback((targetNodeId: string, originNodeId: string, runningId = originNodeId, controller = new AbortController()) => {
-        const previous = generationRequestsRef.current.get(targetNodeId);
-        if (previous?.controller !== controller) {
-            previous?.controller.abort();
-            if (previous && !Array.from(generationRequestsRef.current.values()).some((request) => request.targetNodeId !== targetNodeId && request.controller === previous.controller)) {
-                const previousTaskId = generationTaskIdsRef.current.get(previous.controller);
-                if (previousTaskId) { setGenerationTaskStatus(previousTaskId, "canceled"); forgetGenerationStop(previousTaskId); }
-                generationTaskIdsRef.current.delete(previous.controller);
-            }
-        }
-        generationRequestsRef.current.set(targetNodeId, { targetNodeId, originNodeId, runningNodeId: runningId, controller });
-        if (!generationTaskIdsRef.current.has(controller)) {
-            const originNode = nodesRef.current.find((node) => node.id === originNodeId);
-            const taskId = beginGenerationTask({ projectId, runningNodeId: runningId, originNodeId, title: originNode?.title || t("canvas.taskCenter.untitled"), mode: generationModeForNode(originNode) });
-            generationTaskIdsRef.current.set(controller, taskId);
-            registerGenerationStop(taskId, () => {
-                const ids = new Set(Array.from(generationRequestsRef.current.values()).filter((r) => r.controller === controller).map((r) => r.targetNodeId));
-                controller.abort();
-                deliverVideoNodes(projectId, (items) => items.map((node) => ids.has(node.id) && node.metadata?.status === NODE_STATUS_LOADING
-                    ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_IDLE, images: node.metadata.images?.map((image) => image.status === NODE_STATUS_LOADING ? { ...image, status: NODE_STATUS_ERROR, errorDetails: t("common.requestCanceled") } : image) } } : node));
-            });
-            queueMicrotask(() => {
-                if (!controller.signal.aborted) setGenerationTaskStatus(taskId, "running");
-            });
-        }
-        const taskId = generationTaskIdsRef.current.get(controller);
-        if (taskId) useGenerationTaskStore.getState().setTaskOutput(taskId, targetNodeId);
-        return controller;
-    }, [beginGenerationTask, projectId, setGenerationTaskStatus, t]);
-
-    const finishGenerationRequest = useCallback((targetNodeId: string, controller: AbortController, terminalStatus: CanvasGenerationTerminalStatus = "completed") => {
-        const request = generationRequestsRef.current.get(targetNodeId);
-        if (request?.controller === controller) generationRequestsRef.current.delete(targetNodeId);
-        if (Array.from(generationRequestsRef.current.values()).some((item) => item.controller === controller)) return;
-        const taskId = generationTaskIdsRef.current.get(controller);
-        if (!taskId) return;
-        setGenerationTaskStatus(taskId, controller.signal.aborted ? "canceled" : terminalStatus);
-        forgetGenerationStop(taskId);
-        generationTaskIdsRef.current.delete(controller);
-    }, [setGenerationTaskStatus]);
-
-    const finishGenerationController = useCallback((controller: AbortController, terminalStatus: CanvasGenerationTerminalStatus = "completed") => {
-        generationRequestsRef.current.forEach((request, targetNodeId) => {
-            if (request.controller === controller) generationRequestsRef.current.delete(targetNodeId);
-        });
-        const taskId = generationTaskIdsRef.current.get(controller);
-        if (!taskId) return;
-        setGenerationTaskStatus(taskId, controller.signal.aborted ? "canceled" : terminalStatus);
-        forgetGenerationStop(taskId);
-        generationTaskIdsRef.current.delete(controller);
-    }, [setGenerationTaskStatus]);
-
-    const stopGenerationByRunningId = useCallback((runningId: string) => {
-        const remote = useGenerationTaskStore.getState().tasks.filter((task) => task.projectId === projectId && (task.runningNodeId === runningId || task.resultNodeId === runningId) && (task.status === "queued" || task.status === "running"));
-        for (const task of remote) stopRegisteredGeneration(task.id);
-        const affectedNodeIds = new Set<string>();
-        const affectedControllers = new Set<AbortController>();
-        generationRequestsRef.current.forEach((request) => {
-            if (request.runningNodeId !== runningId) return;
-            request.controller.abort();
-            affectedControllers.add(request.controller);
-            generationRequestsRef.current.delete(request.targetNodeId);
-            affectedNodeIds.add(request.targetNodeId);
-            affectedNodeIds.add(request.originNodeId);
-        });
-        affectedControllers.forEach((controller) => {
-            const taskId = generationTaskIdsRef.current.get(controller);
-            if (taskId) { setGenerationTaskStatus(taskId, "canceled"); forgetGenerationStop(taskId); }
-            generationTaskIdsRef.current.delete(controller);
-        });
-        setRunningNodeId((current) => (current === runningId ? null : current));
-        if (!affectedNodeIds.size) return;
-        setNodes((prev) =>
-            prev.map((node) =>
-                affectedNodeIds.has(node.id) && node.metadata?.status === NODE_STATUS_LOADING
-                    ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_IDLE, errorDetails: undefined, images: node.metadata.images?.map((image) => (image.status === NODE_STATUS_LOADING ? { ...image, status: NODE_STATUS_ERROR, errorDetails: t("common.requestCanceled") } : image)) } }
-                    : node,
-            ),
-        );
-    }, [projectId, setGenerationTaskStatus, t]);
-
-    const confirmStopGeneration = useCallback(
-        (nodeId: string) => {
-            modal.confirm({
-                title: t("canvas.projectPage.stopTitle"),
-                content: t("canvas.projectPage.stopDescription"),
-                okText: t("canvas.projectPage.stop"),
-                cancelText: t("canvas.projectPage.continue"),
-                okButtonProps: { danger: true },
-                onOk: () => stopGenerationByRunningId(nodeId),
-            });
-        },
-        [modal, stopGenerationByRunningId, t],
-    );
-
-    useEffect(() => {
-        if (!hydrated) return;
-        setProjectLoaded(false);
-        const project = openProject(projectId);
-        if (!project) {
-            navigate("/canvas", { replace: true });
-            return;
-        }
-
-        let active = true;
-        const restore = async () => {
-            const activeIds = new Set(useGenerationTaskStore.getState().tasks.filter((task) => task.projectId === projectId && (task.status === "queued" || task.status === "running")).flatMap((task) => [task.originNodeId, task.runningNodeId, task.resultNodeId]));
-            const restoredNodes = await hydrateCanvasImages(resetInterruptedGeneration(project.nodes).map((node, index) => activeIds.has(node.id) ? project.nodes[index] : node));
-            const restoredSessions = await hydrateAssistantImages(project.chatSessions || []);
-            if (!active) return;
-            const latest = openProject(projectId);
-            const initialById = new Map(project.nodes.map((node, index) => [node.id, { node, restored: restoredNodes[index] }]));
-            const reconciledNodes = (latest ?? project).nodes.map((node) => {
-                const original = initialById.get(node.id);
-                return original?.node === node ? original.restored : node;
-            });
-            setNodes(reconciledNodes);
-            setConnections((latest ?? project).connections);
-            setChatSessions(restoredSessions);
-            setActiveChatId(project.activeChatId || null);
-            setBackgroundMode(project.backgroundMode);
-            setShowImageInfo(project.showImageInfo || false);
-            setViewport(project.viewport);
-            historyRef.current = { past: [], future: [] };
-            if (historyCommitTimerRef.current) {
-                clearTimeout(historyCommitTimerRef.current);
-                historyCommitTimerRef.current = null;
-            }
-            lastHistoryRef.current = {
-                nodes: reconciledNodes,
-                connections: (latest ?? project).connections,
-                chatSessions: restoredSessions,
-                activeChatId: project.activeChatId || null,
-                backgroundMode: project.backgroundMode,
-                showImageInfo: project.showImageInfo || false,
-            };
-            setHistoryState({ canUndo: false, canRedo: false });
-            setProjectLoaded(true);
-        };
-        void restore();
-        return () => { active = false; };
-    }, [hydrated, navigate, openProject, projectId]);
-
-    useEffect(() => {
-        if (!projectLoaded || applyingHistoryRef.current || historyPausedRef.current) return;
-        const next = createHistoryEntry();
-        const previous = lastHistoryRef.current;
-        if (
-            previous?.nodes === next.nodes &&
-            previous.connections === next.connections &&
-            previous.chatSessions === next.chatSessions &&
-            previous.activeChatId === next.activeChatId &&
-            previous.backgroundMode === next.backgroundMode &&
-            previous.showImageInfo === next.showImageInfo
-        )
-            return;
-
-        if (historyCommitTimerRef.current) clearTimeout(historyCommitTimerRef.current);
-        historyCommitTimerRef.current = setTimeout(() => {
-            const current = createHistoryEntry();
-            const last = lastHistoryRef.current;
-            if (!last) return;
-            historyRef.current.past = [...historyRef.current.past.slice(-199), last];
-            historyRef.current.future = [];
-            setHistoryState({ canUndo: true, canRedo: false });
-            lastHistoryRef.current = current;
-            historyCommitTimerRef.current = null;
-        }, 180);
-
-        return () => {
-            if (historyCommitTimerRef.current) {
-                clearTimeout(historyCommitTimerRef.current);
-                historyCommitTimerRef.current = null;
-            }
-        };
-    }, [activeChatId, backgroundMode, chatSessions, connections, createHistoryEntry, nodes, projectLoaded, showImageInfo, isNodeDragging]);
-
-    useEffect(() => {
-        if (!projectLoaded || isNodeDragging) return;
-        updateProject(projectId, { nodes, connections, chatSessions, activeChatId, backgroundMode, showImageInfo });
-    }, [activeChatId, backgroundMode, chatSessions, connections, nodes, projectId, projectLoaded, showImageInfo, updateProject, isNodeDragging]);
+    const canvas = useCanvasDocument(projectId, isNodeDragging);
+    const {
+        nodes, setNodes, nodesRef, connections, setConnections, connectionsRef, viewport, setViewport, viewportRef,
+        selectedNodeIds, setSelectedNodeIds, selectedConnectionId, setSelectedConnectionId, contextMenu, setContextMenu,
+        backgroundMode, setBackgroundMode, showImageInfo, setShowImageInfo, projectLoaded, historyState, undoCanvas, redoCanvas,
+    } = canvas;
+    const {
+        runningNodeId, setRunningNodeId, activeVideoIds, startGenerationRequest, finishGenerationRequest, generateNodeRef,
+        stopGenerationByRunningId, confirmStopGeneration, handleGenerateNode, handlePreviewGeneration, handleRetryNode,
+        generationPreview, closePreview, confirmPreview,
+    } = useCanvasGeneration(projectId, canvas, setDialogNodeId);
+    const selectedNodeIdsRef = useRef(selectedNodeIds);
 
     useEffect(() => {
         if (!dialogNodeId) setNodeImageSettingsOpen(false);
     }, [dialogNodeId]);
 
-    useEffect(() => {
-        if (!projectLoaded) return;
-        if (viewportSaveTimerRef.current) clearTimeout(viewportSaveTimerRef.current);
-        viewportSaveTimerRef.current = setTimeout(() => {
-            updateProject(projectId, { viewport: viewportRef.current });
-            viewportSaveTimerRef.current = null;
-        }, 500);
-    }, [projectId, projectLoaded, updateProject, viewport]);
-    useEffect(() => () => {
-        if (!viewportSaveTimerRef.current) return;
-        clearTimeout(viewportSaveTimerRef.current);
-        viewportSaveTimerRef.current = null;
-        updateProject(projectId, { viewport: viewportRef.current });
-    }, [projectId, updateProject]);
-
     useLayoutEffect(() => {
-        nodesRef.current = nodes;
-        connectionsRef.current = connections;
         selectedNodeIdsRef.current = selectedNodeIds;
-        viewportRef.current = viewport;
         connectingParamsRef.current = connectingParams;
         connectionTargetNodeIdRef.current = connectionTargetNodeId;
         pendingConnectionCreateRef.current = pendingConnectionCreate;
-    }, [nodes, connections, selectedNodeIds, viewport, connectingParams, connectionTargetNodeId, pendingConnectionCreate]);
+    }, [selectedNodeIds, connectingParams, connectionTargetNodeId, pendingConnectionCreate]);
 
     useLayoutEffect(() => {
         selectionBoxRef.current = selectionBox;
     }, [selectionBox]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         const el = containerRef.current;
-        if (!el) return;
-
+        if (!projectLoaded || !el) return;
         const updateSize = () => {
-            const rect = el.getBoundingClientRect();
-            setSize({ width: rect.width, height: rect.height });
-            if (!didInitialCenterRef.current) {
-                didInitialCenterRef.current = true;
-                setViewport({ x: rect.width / 2, y: rect.height / 2, k: 1 });
-            }
+            const { width, height } = el.getBoundingClientRect();
+            setSize(last => last.width === width && last.height === height ? last : { width, height });
         };
-
         updateSize();
-        const resizeObserver = new ResizeObserver(updateSize);
-        resizeObserver.observe(el);
-        return () => resizeObserver.disconnect();
-    }, []);
+        const observer = new ResizeObserver(updateSize);
+        observer.observe(el);
+        return () => observer.disconnect();
+    }, [projectLoaded]);
 
     const screenToCanvas = useCallback((clientX: number, clientY: number) => {
         const rect = containerRef.current?.getBoundingClientRect();
@@ -635,10 +277,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 message.warning(t("canvas.incompatibleConnection"));
                 return;
             }
-            const exists = connectionsRef.current.some((conn) => conn.fromNodeId === fromNodeId && conn.toNodeId === toNodeId);
-            if (!exists) {
-                setConnections((prev) => [...prev, { id: `conn-${Date.now()}`, fromNodeId, toNodeId }]);
-            }
+            setConnections((prev) => prev.some((conn) => conn.fromNodeId === fromNodeId && conn.toNodeId === toNodeId)
+                ? prev : [...prev, { id: nanoid(), fromNodeId, toNodeId }]);
             setContextMenu(null);
         },
         [message, t],
@@ -677,38 +317,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     }, [setConnecting]);
 
     const getConnectionDropTarget = useCallback(
-        (clientX: number, clientY: number, current: ConnectionHandle): ConnectionDropTarget => {
-            const world = screenToCanvas(clientX, clientY);
-            const scale = Math.max(viewportRef.current.k, 0.05);
-            const padding = CONNECTION_NODE_HIT_PADDING / scale;
-            const handleRadius = CONNECTION_HANDLE_HIT_RADIUS / scale;
-            let isNearNode = false;
-            let bestNodeId: string | null = null;
-            let bestPriority = Number.POSITIVE_INFINITY;
-
-            [...nodesRef.current]
-                .reverse()
-                .forEach((node) => {
-                    const anchor = getConnectionTargetAnchor(node, current);
-                    const dx = world.x - anchor.x;
-                    const dy = world.y - anchor.y;
-                    const hitsHandle = dx * dx + dy * dy <= handleRadius * handleRadius;
-                    const hitsInside = world.x >= node.position.x && world.x <= node.position.x + node.width && world.y >= node.position.y && world.y <= node.position.y + node.height;
-                    const hitsExpanded = world.x >= node.position.x - padding && world.x <= node.position.x + node.width + padding && world.y >= node.position.y - padding && world.y <= node.position.y + node.height + padding;
-
-                    if (!hitsHandle && !hitsInside && !hitsExpanded) return;
-                    isNearNode = true;
-                    if (node.id === current.nodeId || !normalizeConnection(current.nodeId, node.id, nodesRef.current, current.handleType)) return;
-
-                    const priority = hitsInside ? 0 : hitsHandle ? 1 : 2;
-                    if (priority < bestPriority) {
-                        bestNodeId = node.id;
-                        bestPriority = priority;
-                    }
-                });
-
-            return { nodeId: bestNodeId, isNearNode };
-        },
+        (clientX: number, clientY: number, current: ConnectionHandle) =>
+            findConnectionDropTarget(nodesRef.current, current, screenToCanvas(clientX, clientY), viewportRef.current.k),
         [screenToCanvas],
     );
 
@@ -716,9 +326,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     const viewBounds = useMemo(() => {
         const padding = 280;
-        const rect = containerRef.current?.getBoundingClientRect();
-        const width = rect?.width || size.width;
-        const height = rect?.height || size.height;
+        const { width, height } = size;
         const viewLeft = -viewport.x / viewport.k - padding;
         const viewTop = -viewport.y / viewport.k - padding;
         const viewRight = viewLeft + width / viewport.k + padding * 2;
@@ -784,25 +392,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         return { nodeIds, connectionIds };
     }, [activeNodeId, connections]);
 
-    const configInputsById = useMemo(() => {
-        const map = new Map<string, NodeGenerationInput[]>();
-        nodes.forEach((node) => {
-            if (node.type !== CanvasNodeType.Config) return;
-            map.set(node.id, buildNodeGenerationInputs(node.id, nodes, connections));
-        });
-        return map;
-    }, [connections, nodes]);
-    const mentionReferencesByNodeId = useMemo(() => {
-        const map = new Map<string, ReturnType<typeof buildNodeMentionReferences>>();
-        nodes.forEach((node) => map.set(node.id, buildNodeMentionReferences(node, nodes, connections)));
-        return map;
-    }, [connections, nodes]);
-    const referenceLabelsByConnectionId = useMemo(() => {
-        const labels = new Map<string, string>();
-        const targetNodeIds = new Set(connections.map((connection) => connection.toNodeId));
-        targetNodeIds.forEach((nodeId) => buildReferenceConnectionLabels(nodeId, nodes, connections).forEach((label, connectionId) => labels.set(connectionId, label)));
-        return labels;
-    }, [connections, nodes]);
+    const renderIndex = useMemo(() => createCanvasRenderIndex(nodes, connections), [nodes, connections, nodeRegistryVersion, t]);
     const missingMedia = useMemo(() => findMissingCanvasMedia(nodes), [nodes]);
     const { applyOps } = useCanvasOps({
         projectId,
@@ -1081,55 +671,6 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         [size.height, size.width],
     );
 
-    const applyHistory = useCallback((entry: CanvasHistoryEntry) => {
-        if (historyCommitTimerRef.current) {
-            clearTimeout(historyCommitTimerRef.current);
-            historyCommitTimerRef.current = null;
-        }
-        applyingHistoryRef.current = true;
-        const restored = resetInterruptedGeneration(entry.nodes);
-        setNodes(restored);
-        setConnections(entry.connections);
-        setChatSessions(entry.chatSessions);
-        setActiveChatId(entry.activeChatId);
-        setBackgroundMode(entry.backgroundMode);
-        setShowImageInfo(entry.showImageInfo);
-        setSelectedNodeIds(new Set());
-        setSelectedConnectionId(null);
-        setContextMenu(null);
-        setTimeout(() => {
-            lastHistoryRef.current = { ...entry, nodes: restored };
-            applyingHistoryRef.current = false;
-            setHistoryState({ canUndo: historyRef.current.past.length > 0, canRedo: historyRef.current.future.length > 0 });
-        });
-    }, []);
-
-    const historyBlocked = useCallback(() => {
-        const saving = Object.entries(useVideoDeliveries.getState()).some(([key, transfer]) =>
-            transfer.status === "saving" && JSON.parse(key)[0] === projectId);
-        if (!saving && !activeGenerationIds(projectId).size) return false;
-        message.warning(t("canvas.historyBusy"));
-        return true;
-    }, [message, projectId, t]);
-
-    const undoCanvas = useCallback(() => {
-        if (historyBlocked()) return;
-        const previous = historyRef.current.past.pop();
-        const current = lastHistoryRef.current;
-        if (!previous || !current) return;
-        historyRef.current.future.push(current);
-        applyHistory(previous);
-    }, [applyHistory, historyBlocked]);
-
-    const redoCanvas = useCallback(() => {
-        if (historyBlocked()) return;
-        const next = historyRef.current.future.pop();
-        const current = lastHistoryRef.current;
-        if (!next || !current) return;
-        historyRef.current.past.push(current);
-        applyHistory(next);
-    }, [applyHistory, historyBlocked]);
-
     // Nudge selected (unlocked) nodes with the arrow keys.
     const moveSelectedNodesBy = useCallback((dx: number, dy: number) => {
         const ids = selectedNodeIdsRef.current;
@@ -1289,23 +830,6 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         }
     }, [currentProject?.title, message, t, theme.canvas.background]);
 
-    // Notify the browser when a generation task finishes while the page is in the background.
-    const generationTasks = useGenerationTaskStore((state) => state.tasks);
-    const activeVideoIds = useMemo(() => activeGenerationIds(projectId, generationTasks), [generationTasks, projectId]);
-    const generationTasksRef = useRef(generationTasks);
-    useEffect(() => {
-        const previous = generationTasksRef.current;
-        generationTasksRef.current = generationTasks;
-        generationTasks.forEach((task) => {
-            if (task.projectId !== projectId) return;
-            const before = previous.find((item) => item.id === task.id);
-            const wasActive = before && (before.status === "queued" || before.status === "running");
-            if (!wasActive) return;
-            if (task.status === "completed") notifyGeneration(t("canvas.generationComplete"), task.title);
-            else if (task.status === "failed") notifyGeneration(t("canvas.projectPage.generationFailed"), task.title);
-        });
-    }, [generationTasks, projectId, t]);
-
     const handleCanvasMouseDown = useCallback(
         (event: ReactPointerEvent<HTMLDivElement>) => {
             setContextMenu(null);
@@ -1379,70 +903,27 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         const currentNodes = nodesRef.current;
         const nextSelected = pendingSelectionRef.current ?? selectNodeByEvent(event, nodeId).nextSelected;
         pendingSelectionRef.current = null;
-        const dragIds = new Set(nextSelected);
-        currentNodes.forEach((node) => {
-            if (!nextSelected.has(node.id)) return;
-            if (node.type === CanvasNodeType.Group) {
-                currentNodes.forEach((child) => {
-                    if (child.metadata?.groupId === node.id) dragIds.add(child.id);
-                });
-            }
-        });
-        dragRef.current = {
-            isDraggingNode: true,
-            hasMoved: false,
-            startX: event.clientX,
-            startY: event.clientY,
-            startK: viewportRef.current.k,
-            initialSelectedNodes: currentNodes.filter((node) => dragIds.has(node.id)).map((node) => ({ id: node.id, x: node.position.x, y: node.position.y })),
-        };
-        historyPausedRef.current = true;
+        dragRef.current = startNodeDrag(currentNodes, nextSelected, event, viewportRef.current.k);
         nodeDraggingRef.current = true;
         setIsNodeDragging(true);
     }, []);
 
-    const finishNodeDrag = useCallback((clientX?: number, clientY?: number) => {
-        if (rafRef.current) {
-            cancelAnimationFrame(rafRef.current);
-            rafRef.current = null;
-        }
+    const finishNodeDrag = useCallback((event?: MouseEvent) => {
+        const drag = dragRef.current;
+        if (!drag) return;
+        if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+        dragRef.current = null;
         setAlignmentGuides({ x: [], y: [] });
-        if (!dragRef.current.isDraggingNode) return;
-
-        const wasClick = !dragRef.current.hasMoved && dragRef.current.initialSelectedNodes.length === 1;
-        const clickedNodeId = dragRef.current.initialSelectedNodes[0]?.id;
-        const currentViewport = viewportRef.current;
-        // Keep the scale captured at drag start so zooming mid-drag does not make the nodes jump.
-        const dragK = dragRef.current.startK || currentViewport.k;
-        const dx = clientX == null ? 0 : (clientX - dragRef.current.startX) / dragK;
-        const dy = clientY == null ? 0 : (clientY - dragRef.current.startY) / dragK;
-        const initialPositions = dragRef.current.initialSelectedNodes;
-
-        historyPausedRef.current = false;
+        const wasClick = !drag.hasMoved && drag.ids.size === 1;
+        const clickedNodeId = drag.ids.values().next().value;
         nodeDraggingRef.current = false;
         setIsNodeDragging(false);
         setDropTargetGroupId(null);
-        if (dragRef.current.hasMoved && clientX != null && clientY != null) {
-            const movedIds = new Set(initialPositions.map((item) => item.id));
-            setNodes((prev) => {
-                const moved = prev.map((node) => {
-                    const initial = initialPositions.find((item) => item.id === node.id);
-                    return initial ? { ...node, position: { x: initial.x + dx, y: initial.y + dy } } : node;
-                });
-                const targetGroup = findGroupDropTarget(movedIds, moved);
-                if (targetGroup) return snapNodesIntoGroup(movedIds, moved, targetGroup);
-                return moved.map((node) => {
-                    if (!movedIds.has(node.id) || node.type === CanvasNodeType.Group) return node;
-                    const groupId = findContainingGroupId(node, moved);
-                    if (node.metadata?.groupId === groupId) return node;
-                    return { ...node, metadata: { ...node.metadata, groupId } };
-                });
-            });
+        if (drag.hasMoved && event) {
+            const offset = dragOffset(drag, event);
+            setNodes(prev => finishDraggedNodes(prev, drag, offset));
         }
-
-        dragRef.current.isDraggingNode = false;
-        dragRef.current.hasMoved = false;
-        dragRef.current.initialSelectedNodes = [];
         if (wasClick && clickedNodeId) {
             const clickedNode = nodesRef.current.find((node) => node.id === clickedNodeId);
             const clickedDefinition = clickedNode ? getNodeDefinition(clickedNode.type) : undefined;
@@ -1459,36 +940,20 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     const handleGlobalMouseMove = useCallback(
         (event: MouseEvent) => {
-            const currentViewport = viewportRef.current;
-
-            if (dragRef.current.isDraggingNode) {
-                const dragK = dragRef.current.startK || currentViewport.k;
-                const dx = (event.clientX - dragRef.current.startX) / dragK;
-                const dy = (event.clientY - dragRef.current.startY) / dragK;
-                const initialPositions = dragRef.current.initialSelectedNodes;
-                if (Math.abs(event.clientX - dragRef.current.startX) > 3 || Math.abs(event.clientY - dragRef.current.startY) > 3) {
-                    dragRef.current.hasMoved = true;
-                }
-
-                const movedIds = new Set(initialPositions.map((item) => item.id));
-                const previewNodes = nodesRef.current.map((node) => {
-                    const initial = initialPositions.find((item) => item.id === node.id);
-                    return initial ? { ...node, position: { x: initial.x + dx, y: initial.y + dy } } : node;
-                });
-                // Snap to nearby node edges/centers and show alignment guides; hold Alt to disable snapping.
-                const snap = event.altKey ? { dx, dy, guidesX: [] as number[], guidesY: [] as number[] } : computeAlignmentSnap(previewNodes, movedIds, dx, dy, 6 / currentViewport.k);
-                setAlignmentGuides({ x: snap.guidesX, y: snap.guidesY });
-                setDropTargetGroupId(findGroupDropTarget(movedIds, previewNodes)?.id || null);
-
-                if (rafRef.current) cancelAnimationFrame(rafRef.current);
+            const drag = dragRef.current;
+            if (drag) {
+                if (!drag.hasMoved && Math.abs(event.clientX - drag.x) <= 3 && Math.abs(event.clientY - drag.y) <= 3) return;
+                drag.hasMoved = true;
+                if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
                 rafRef.current = requestAnimationFrame(() => {
-                    setNodes((prev) =>
-                        prev.map((node) => {
-                            const initial = initialPositions.find((item) => item.id === node.id);
-                            return initial ? { ...node, position: { x: initial.x + snap.dx, y: initial.y + snap.dy } } : node;
-                        }),
-                    );
                     rafRef.current = null;
+                    if (dragRef.current !== drag) return;
+                    const offset = dragOffset(drag, event);
+                    const current = nodesRef.current;
+                    const preview = moveDraggedNodes(current, drag, offset);
+                    setAlignmentGuides(offset.guides);
+                    setDropTargetGroupId(findGroupDropTarget(drag.ids, preview)?.id ?? null);
+                    setNodes(prev => prev === current ? preview : moveDraggedNodes(prev, drag, offset));
                 });
                 return;
             }
@@ -1538,7 +1003,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     const handleGlobalMouseUp = useCallback(
         (event: MouseEvent) => {
-            finishNodeDrag(event.clientX, event.clientY);
+            finishNodeDrag(event);
 
             selectionBoxRef.current = null;
             setSelectionBox(null);
@@ -1564,7 +1029,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     useEffect(() => {
         const handlePointerUp = (event: PointerEvent) => {
-            finishNodeDrag(event.clientX, event.clientY);
+            finishNodeDrag(event);
             // Pointer events keep firing with pointer capture even outside the window; always clear the marquee here.
             selectionBoxRef.current = null;
             setSelectionBox(null);
@@ -1573,7 +1038,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         // Releasing the mouse outside the window never sends a mouseup here, so end drags/marquee when the pointer leaves.
         const handleWindowMouseOut = (event: MouseEvent) => {
             if (event.relatedTarget) return;
-            if (dragRef.current.isDraggingNode) finishNodeDrag();
+            if (dragRef.current) finishNodeDrag();
             if (selectionBoxRef.current) {
                 selectionBoxRef.current = null;
                 setSelectionBox(null);
@@ -1949,6 +1414,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const saveNodeAsset = useCallback(
         async (node: CanvasNodeData) => {
             if (useVideoDeliveries.getState()[videoDeliveryKey(projectId, node.id)]) return void message.warning(t("canvas.videoNotSaved"));
+            if (useAssetStore.getState().storageError || !useAssetStore.getState().hydrated) return void message.error(t("assets.storageError"));
             const storageKey = node.metadata?.storageKey;
             if (storageKey && useAssetStore.getState().assets.some((item) => "storageKey" in item.data && item.data.storageKey === storageKey)) {
                 message.info(t("canvas.projectPage.assetExists"));
@@ -2388,683 +1854,6 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         setContextMenu(null);
     }, []);
 
-    const handleGenerateNode = useCallback(
-        async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string, confirmedReferences?: NodeGenerationContext) => {
-            const { setNodes, setConnections } = generationWriters(projectId);
-            const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
-            if (!sourceNode) return;
-            if (mode === "video" && (activeGenerationIds(projectId).has(nodeId) || useVideoDeliveries.getState()[videoDeliveryKey(projectId, nodeId)]?.status === "saving")) {
-                message.warning(t("canvas.videoBusy"));
-                return;
-            }
-            const generationConfig = buildGenerationConfig(effectiveConfig, sourceNode, mode);
-            if (!isAiConfigReady(generationConfig, generationConfig.model)) {
-                openConfigDialog(true);
-                return;
-            }
-
-            // useBuiltinPanel.writeBackToSelf reuses built-in generation while writing the result back to the plugin node.
-            // Image mode currently supports display-only nodes such as panoramas, with a useBuiltinPanel.promptPrefix.
-            const builtinPanel = sourceNode ? getNodeDefinition(sourceNode.type)?.useBuiltinPanel : undefined;
-            if (sourceNode && builtinPanel?.writeBackToSelf && builtinPanel.mode === "image") {
-                const scene = prompt.trim();
-                if (!scene) return;
-                setRunningNodeId(nodeId);
-                const controller = startGenerationRequest(nodeId, nodeId, nodeId);
-                let terminalStatus: CanvasGenerationTerminalStatus = "completed";
-                setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, prompt: scene, status: NODE_STATUS_LOADING, errorDetails: undefined } } : node)));
-                try {
-                    const fullPrompt = (builtinPanel.promptPrefix || "") + scene;
-                    // Upstream image nodes become references; without them this is text-to-image.
-                    const upstreamNodes = connectionsRef.current
-                        .filter((conn) => conn.toNodeId === nodeId)
-                        .map((conn) => nodesRef.current.find((node) => node.id === conn.fromNodeId))
-                        .filter((node): node is CanvasNodeData => Boolean(node));
-                    const refs = upstreamNodes.flatMap((up) =>
-                        typeof up.metadata?.content === "string" && up.metadata.content && up.type !== sourceNode.type
-                            ? [{ id: up.id, name: `${up.title || up.id}.png`, type: up.metadata.mimeType || "image/png", dataUrl: up.metadata.content, storageKey: up.metadata.storageKey }]
-                            : [],
-                    );
-                    const image = refs.length
-                        ? await requestEdit({ ...generationConfig, count: "1" }, fullPrompt, refs, undefined, { signal: controller.signal }).then((items) => items[0])
-                        : await requestGeneration({ ...generationConfig, count: "1" }, fullPrompt, { signal: controller.signal }).then((items) => items[0]);
-                    const uploaded = await uploadImage(image.dataUrl);
-                    setNodes((prev) =>
-                        prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), prompt: scene, model: generationConfig.model, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)),
-                    );
-                    setDialogNodeId(null);
-                } catch (error) {
-                    if (!isGenerationCanceled(error)) {
-                        terminalStatus = "failed";
-                        const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
-                        message.error(errorDetails);
-                        setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails } } : node)));
-                    }
-                } finally {
-                    finishGenerationRequest(nodeId, controller, terminalStatus);
-                }
-                return;
-            }
-
-            setRunningNodeId(nodeId);
-            const runController = startGenerationRequest(nodeId, nodeId, nodeId);
-            const sourceTextContent = sourceNode?.type === CanvasNodeType.Text ? sourceNode.metadata?.content?.trim() || "" : "";
-            const editingTextNode = mode === "text" && Boolean(sourceTextContent);
-            let generationContext: Awaited<ReturnType<typeof hydrateNodeGenerationContext>>;
-            try {
-                const includeAllConnected = mode === "video" && await shouldIncludeAllVideoReferences(generationConfig);
-                const context = buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, editingTextNode ? t("canvas.projectPage.editTextPrompt", { source: sourceTextContent, prompt }) : prompt, includeAllConnected);
-                if (confirmedReferences && (!includeAllConnected || !equalGenerationReferences(confirmedReferences, context))) {
-                    throw new Error(t("canvas.referencePreviewChanged"));
-                }
-                const selectedContext = confirmedReferences ?? context;
-                if (mode === "video") {
-                    const [warning] = videoInputWarnings(generationConfig, {
-                        image: selectedContext.referenceImages.length,
-                        video: selectedContext.referenceVideos.length,
-                        audio: selectedContext.referenceAudios.length,
-                    });
-                    if (warning) throw new Error(warning);
-                    if (includeAllConnected && !selectedContext.referenceImages.length && !selectedContext.referenceVideos.length && !selectedContext.referenceAudios.length) {
-                        throw new Error(t("canvas.videoMediaRequired"));
-                    }
-                }
-                if (selectedContext.referenceVideos.some((video) => useVideoDeliveries.getState()[videoDeliveryKey(projectId, video.id)])) {
-                    throw new Error(t("canvas.videoNotSaved"));
-                }
-                // ComfyUI can upload the original stored Blob directly.
-                generationContext = mode === "video" && resolveModelWorkflowId(generationConfig, generationConfig.model) ? selectedContext : await hydrateNodeGenerationContext(selectedContext);
-            } catch (error) {
-                if (!isGenerationCanceled(error)) message.error(error instanceof Error ? error.message : t("canvas.projectPage.generationFailed"));
-                finishGenerationController(runController, "failed");
-                setRunningNodeId(null);
-                return;
-            }
-            const effectivePrompt = generationContext.prompt.trim();
-            if (runController.signal.aborted) {
-                finishGenerationController(runController);
-                setRunningNodeId(null);
-                return;
-            }
-            const markSourceStatus = sourceNode?.type !== CanvasNodeType.Image && !editingTextNode;
-            if (!effectivePrompt && (mode === "text" || mode === "audio")) {
-                finishGenerationController(runController);
-                setRunningNodeId(null);
-                return;
-            }
-            let pendingChildIds: string[] = [];
-            let terminalStatus: CanvasGenerationTerminalStatus = "completed";
-            if (markSourceStatus) setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, ...(node.type === CanvasNodeType.Config ? {} : { prompt }), status: NODE_STATUS_LOADING, errorDetails: undefined } } : node)));
-
-            try {
-                if (mode === "image") {
-                    const count = getGenerationCount(generationConfig.count);
-                    const isConfigNode = sourceNode?.type === CanvasNodeType.Config;
-                    const isImageNode = sourceNode?.type === CanvasNodeType.Image;
-                    const isEmptyImageNode = isImageNode && !sourceNode?.metadata?.content;
-                    const sourceReference =
-                        isImageNode && sourceNode?.metadata?.content
-                            ? [{ id: sourceNode.id, name: `${sourceNode.title || sourceNode.id}.png`, type: sourceNode.metadata.mimeType || "image/png", dataUrl: sourceNode.metadata.content, storageKey: sourceNode.metadata.storageKey }]
-                            : [];
-                    const referenceImages = sourceReference.length ? sourceReference : generationContext.referenceImages;
-                    const generationType = referenceImages.length ? ("edit" as const) : ("generation" as const);
-                    const generationMetadata = buildImageGenerationMetadata(generationType, generationConfig, count, referenceImages);
-                    const parentConfig = NODE_DEFAULT_SIZE[isConfigNode ? CanvasNodeType.Config : isImageNode ? CanvasNodeType.Image : CanvasNodeType.Text];
-                    const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
-                    const parentPosition = sourceNode?.position || { x: 0, y: 0 };
-                    const rootId = isEmptyImageNode ? nodeId : nanoid();
-                    const imageIds = Array.from({ length: count }, () => nanoid());
-                    pendingChildIds = [rootId];
-                    const rootNode: CanvasNodeData = {
-                        id: rootId,
-                        type: CanvasNodeType.Image,
-                        title: effectivePrompt.slice(0, 32) || "Generated Image",
-                        position: {
-                            x: isEmptyImageNode ? parentPosition.x : parentPosition.x + parentConfig.width + 96,
-                            y: parentPosition.y + parentConfig.height / 2 - imageConfig.height / 2,
-                        },
-                        width: isEmptyImageNode ? sourceNode?.width || imageConfig.width : imageConfig.width,
-                        height: isEmptyImageNode ? sourceNode?.height || imageConfig.height : imageConfig.height,
-                        metadata: {
-                            prompt: effectivePrompt,
-                            status: NODE_STATUS_LOADING,
-                            images: imageIds.map((id) => ({ id, status: NODE_STATUS_LOADING, content: "", storageKey: "", naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "" })),
-                            ...generationMetadata,
-                        },
-                    };
-
-                    setNodes((prev) => [
-                        ...prev.map((node) =>
-                            node.id === nodeId
-                                ? isConfigNode
-                                    ? {
-                                          ...node,
-                                          metadata: { ...node.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined },
-                                      }
-                                    : isEmptyImageNode
-                                      ? {
-                                            ...node,
-                                            position: rootNode.position,
-                                            width: rootNode.width,
-                                            height: rootNode.height,
-                                            title: rootNode.title,
-                                            metadata: { ...node.metadata, ...rootNode.metadata, errorDetails: undefined },
-                                        }
-                                      : isImageNode
-                                        ? {
-                                              ...node,
-                                              metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS, errorDetails: undefined },
-                                          }
-                                        : {
-                                              ...node,
-                                              type: CanvasNodeType.Text,
-                                              title: prompt.slice(0, 32) || "Prompt",
-                                              width: parentConfig.width,
-                                              height: parentConfig.height,
-                                              metadata: { ...node.metadata, content: prompt, prompt, status: NODE_STATUS_SUCCESS, fontSize: 14, errorDetails: undefined },
-                                          }
-                                : node,
-                        ),
-                        ...(isEmptyImageNode ? [] : [rootNode]),
-                    ]);
-                    if (!isEmptyImageNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: rootId }]);
-                    setSelectedNodeIds(new Set([nodeId]));
-                    setSelectedConnectionId(null);
-                    setDialogNodeId(nodeId);
-
-                    const controller = rootId === nodeId ? runController : startGenerationRequest(rootId, nodeId, nodeId, runController);
-                    let hasSuccess = false;
-                    let hasFailure = false;
-                    let firstError = "";
-                    await Promise.all(
-                        imageIds.map(async (imageId) => {
-                            try {
-                                const image = referenceImages.length
-                                    ? await requestEdit({ ...generationConfig, count: "1" }, effectivePrompt, referenceImages, undefined, { signal: controller.signal }).then((items) => items[0])
-                                    : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, { signal: controller.signal }).then((items) => items[0]);
-                                const uploaded = await uploadImage(image.dataUrl);
-                                const imageSize = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
-                                const item: CanvasNodeImage = { id: imageId, status: NODE_STATUS_SUCCESS, content: uploaded.url, storageKey: uploaded.storageKey, naturalWidth: uploaded.width, naturalHeight: uploaded.height, bytes: uploaded.bytes, mimeType: uploaded.mimeType };
-                                setNodes((prev) =>
-                                    prev.map((node) => {
-                                        if (node.id !== rootId) return node;
-                                        const images = node.metadata?.images?.map((image) => (image.id === imageId ? item : image)) || [];
-                                        if (node.metadata?.primaryImageId) return { ...node, metadata: { ...node.metadata, images } };
-                                        const center = { x: node.position.x + node.width / 2, y: node.position.y + node.height / 2 };
-                                        return {
-                                            ...node,
-                                            position: { x: center.x - imageSize.width / 2, y: center.y - imageSize.height / 2 },
-                                            ...imageSize,
-                                            metadata: {
-                                                ...node.metadata,
-                                                content: item.content,
-                                                storageKey: item.storageKey,
-                                                naturalWidth: item.naturalWidth,
-                                                naturalHeight: item.naturalHeight,
-                                                bytes: item.bytes,
-                                                mimeType: item.mimeType,
-                                                images,
-                                                primaryImageId: imageId,
-                                            },
-                                        };
-                                    }),
-                                );
-                                hasSuccess = true;
-                                if (isConfigNode) setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)));
-                                return true;
-                            } catch (error) {
-                                if (isGenerationCanceled(error)) return false;
-                                const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
-                                if (!firstError) firstError = errorDetails;
-                                hasFailure = true;
-                                setNodes((prev) => prev.map((node) => (node.id === rootId ? { ...node, metadata: { ...node.metadata, images: node.metadata?.images?.map((image) => (image.id === imageId ? { ...image, status: NODE_STATUS_ERROR, errorDetails } : image)) } } : node)));
-                            }
-                            return false;
-                        }),
-                    );
-                    if (rootId !== nodeId) finishGenerationRequest(rootId, controller);
-                    if (controller.signal.aborted) {
-                        setNodes((prev) => prev.map((node) => (node.id === nodeId && isConfigNode && node.metadata?.status === NODE_STATUS_LOADING ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_IDLE, errorDetails: undefined } } : node)));
-                        return;
-                    }
-                    if (hasFailure && !hasSuccess) terminalStatus = "failed";
-                    if (hasFailure) {
-                        message.error(hasSuccess ? t("canvas.projectPage.partialFailed") : firstError || t("canvas.projectPage.generationFailed"));
-                    }
-                    setNodes((prev) =>
-                        prev.map((node) =>
-                            node.id === nodeId && isConfigNode
-                                ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : t("canvas.projectPage.generationFailed") } }
-                                : node.id === rootId
-                                  ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : t("canvas.projectPage.allFailed") } }
-                                    : node,
-                        ),
-                    );
-                    return;
-                }
-
-                if (mode === "video") {
-                    const { model, size, videoSeconds, vquality, videoGenerateAudio, videoWatermark } = generationConfig;
-                    const workflowId = resolveModelWorkflowId(generationConfig, model);
-                    const preset = workflowId ? await getComfyWorkflowPreset(workflowId) : null;
-                    if (runController.signal.aborted) return;
-                    const spec = nodeSizeFromRatio(generationConfig.size, NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
-                    const inPlace = writesVideoInPlace(sourceNode);
-                    const videoId = inPlace ? nodeId : nanoid();
-                    const deliveryId = nanoid();
-                    const parent = sourceNode?.position || { x: 0, y: 0 };
-                    const videoNode: CanvasNodeData = {
-                        id: videoId,
-                        type: CanvasNodeType.Video,
-                        title: effectivePrompt.slice(0, 32) || "Generated Video",
-                        position: inPlace ? sourceNode.position : { x: parent.x + (sourceNode.width || spec.width) + 96, y: parent.y },
-                        width: inPlace ? sourceNode.width : spec.width,
-                        height: inPlace ? sourceNode.height : spec.height,
-                        metadata: {
-                            prompt,
-                            status: NODE_STATUS_LOADING,
-                            model: generationConfig.model,
-                            size: generationConfig.size,
-                            seconds: generationConfig.videoSeconds,
-                            vquality: generationConfig.vquality,
-                            generateAudio: generationConfig.videoGenerateAudio,
-                            watermark: generationConfig.videoWatermark,
-                            references: generationReferenceUrls(generationContext),
-                            videoRetry: {
-                                taskId: generationTaskIdsRef.current.get(runController),
-                                editorPrompt: prompt,
-                                deliveryId,
-                                prompt: effectivePrompt,
-                                workflowId: workflowId || undefined,
-                                workflowUpdatedAt: preset?.updatedAt,
-                                options: { model, size, videoSeconds, vquality, videoGenerateAudio, videoWatermark },
-                                images: generationContext.referenceImages.map((image) => image.storageKey ? { ...image, dataUrl: "", url: undefined } : image),
-                                videos: generationContext.referenceVideos.map((video) => video.storageKey ? { ...video, url: "" } : video),
-                                audios: generationContext.referenceAudios.map((audio) => audio.storageKey ? { ...audio, url: "" } : audio),
-                            },
-                        },
-                    };
-                    pendingChildIds = [videoId];
-                    setNodes((prev) =>
-                        inPlace
-                            ? prev.map((node) => (node.id === nodeId ? beginVideoNode(node, videoNode) : node))
-                            : [...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node)), videoNode],
-                    );
-                    if (!inPlace) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: videoId }]);
-                    const controller = inPlace ? runController : startGenerationRequest(videoId, nodeId, nodeId, runController);
-                    const taskId = generationTaskIdsRef.current.get(controller);
-                    if (taskId) useGenerationTaskStore.getState().setTaskOutput(taskId, videoId);
-                    const delivery = createVideoDelivery(projectId, videoId, (video) => {
-                        const videoSize = fitNodeSize(video.width || spec.width, video.height || spec.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
-                        deliverVideoNodes(projectId, (prev) =>
-                            prev.map((node) =>
-                                node.id === videoId && node.metadata?.videoRetry?.deliveryId === deliveryId
-                                    ? {
-                                          ...applyDeliveredVideo(node, video),
-                                          ...(inPlace && sourceNode.metadata?.content ? {} : {
-                                              width: videoSize.width,
-                                              height: videoSize.height,
-                                              position: { x: node.position.x + node.width / 2 - videoSize.width / 2, y: node.position.y + node.height / 2 - videoSize.height / 2 },
-                                          }),
-                                      }
-                                    : node,
-                            ),
-                        );
-                    }, taskId);
-                    try {
-                        const result = await requestVideoGeneration(generationConfig, effectivePrompt, generationContext.referenceImages, generationContext.referenceVideos, generationContext.referenceAudios, {
-                            signal: controller.signal,
-                            onVideoOutput: delivery.onVideoOutput,
-                            onCancelUnconfirmed: () => {
-                                if (taskId) useGenerationTaskStore.getState().setTaskStatus(taskId, "unconfirmed");
-                                message.warning(t("canvas.videoCancelUnconfirmed"));
-                            },
-                            onVideoJob: (job) => {
-                                if (taskId) useGenerationTaskStore.getState().setTaskOutput(taskId, videoId, job.promptId);
-                                deliverVideoNodes(projectId, (prev) => prev.map((node) => node.id === videoId && node.metadata?.videoRetry?.deliveryId === deliveryId
-                                    ? { ...node, metadata: { ...node.metadata, comfyVideoJob: job } } : node));
-                            },
-                        });
-                        const saved = await storeGeneratedVideo(result);
-                        if (controller.signal.aborted) return delivery.cancel();
-                        delivery.succeed(saved);
-                    } catch (error) {
-                        if (controller.signal.aborted) delivery.cancel();
-                        else delivery.fail();
-                        const errorDetails = error instanceof Error ? error.message : String(error);
-                        deliverVideoNodes(projectId, (prev) => prev.map((node) => node.id === videoId && node.metadata?.videoRetry?.deliveryId === deliveryId
-                            ? { ...node, metadata: { ...node.metadata, status: controller.signal.aborted ? NODE_STATUS_IDLE : NODE_STATUS_ERROR, errorDetails } } : node));
-                        throw error;
-                    } finally {
-                        if (videoId !== nodeId) finishGenerationRequest(videoId, controller);
-                    }
-                    return;
-                }
-
-                if (mode === "audio") {
-                    const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Audio];
-                    const isEmptyAudioNode = sourceNode?.type === CanvasNodeType.Audio && !sourceNode.metadata?.content;
-                    const audioId = isEmptyAudioNode ? nodeId : nanoid();
-                    const parent = sourceNode?.position || { x: 0, y: 0 };
-                    const audioNode: CanvasNodeData = {
-                        id: audioId,
-                        type: CanvasNodeType.Audio,
-                        title: effectivePrompt.slice(0, 32) || "Generated Audio",
-                        position: isEmptyAudioNode ? sourceNode.position : { x: parent.x + (sourceNode?.width || spec.width) + 96, y: parent.y + ((sourceNode?.height || spec.height) - spec.height) / 2 },
-                        width: isEmptyAudioNode ? sourceNode.width : spec.width,
-                        height: isEmptyAudioNode ? sourceNode.height : spec.height,
-                        metadata: { prompt: effectivePrompt, status: NODE_STATUS_LOADING, ...buildAudioGenerationMetadata(generationConfig) },
-                    };
-                    pendingChildIds = [audioId];
-                    setNodes((prev) =>
-                        isEmptyAudioNode
-                            ? prev.map((node) => (node.id === nodeId ? { ...node, ...audioNode } : node))
-                            : [...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node)), audioNode],
-                    );
-                    if (!isEmptyAudioNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: audioId }]);
-                    const controller = startGenerationRequest(audioId, nodeId, nodeId, runController);
-                    try {
-                        const audio = await storeGeneratedAudio(await requestAudioGeneration(generationConfig, effectivePrompt, { signal: controller.signal }), generationConfig.audioFormat);
-                        setNodes((prev) => prev.map((node) => (node.id === audioId ? { ...node, metadata: { ...node.metadata, ...audioMetadata(audio), prompt: effectivePrompt, ...buildAudioGenerationMetadata(generationConfig) } } : node)));
-                    } finally {
-                        if (audioId !== nodeId) finishGenerationRequest(audioId, controller);
-                    }
-                    return;
-                }
-
-                let streamed = "";
-                const isConfigNode = sourceNode?.type === CanvasNodeType.Config;
-                const textCount = isConfigNode ? getGenerationCount(generationConfig.count) : 1;
-                const parentConfig = NODE_DEFAULT_SIZE[isConfigNode ? CanvasNodeType.Config : CanvasNodeType.Text];
-                const textConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Text];
-                const parentPosition = sourceNode?.position || { x: 0, y: 0 };
-                const childIds = isConfigNode || editingTextNode ? Array.from({ length: textCount }, () => nanoid()) : [];
-                pendingChildIds = childIds;
-                if (isConfigNode || editingTextNode) {
-                    const childNodes: CanvasNodeData[] = childIds.map((id, index) => ({
-                        id,
-                        type: CanvasNodeType.Text,
-                        title: effectivePrompt.slice(0, 32) || "Generated Text",
-                        position: {
-                            x: parentPosition.x + parentConfig.width + 96,
-                            y: parentPosition.y + parentConfig.height / 2 - textConfig.height / 2 + (index - (textCount - 1) / 2) * (textConfig.height + 36),
-                        },
-                        width: textConfig.width,
-                        height: textConfig.height,
-                        metadata: { prompt: effectivePrompt, status: NODE_STATUS_LOADING, fontSize: 14, model: generationConfig.model, reasoningEffort: generationConfig.reasoningEffort },
-                    }));
-                    setNodes((prev) => [...prev.map((node) => (node.id === nodeId && isConfigNode ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined } } : node)), ...childNodes]);
-                    setConnections((prev) => [...prev, ...childIds.map((childId) => ({ id: nanoid(), fromNodeId: nodeId, toNodeId: childId }))]);
-                }
-
-                const controller = runController;
-                const textTargetIds = childIds.length ? childIds : [nodeId];
-                textTargetIds.forEach((targetNodeId) => startGenerationRequest(targetNodeId, nodeId, nodeId, controller));
-                const answers = await Promise.all(
-                    textTargetIds.map((targetNodeId) => {
-                        let localStreamed = "";
-                        return requestImageQuestion(
-                            generationConfig,
-                            buildNodeResponseMessages({ ...generationContext, prompt: effectivePrompt }),
-                            (text) => {
-                                localStreamed = text;
-                                streamed = text;
-                                if (isConfigNode) return;
-                                setNodes((prev) => prev.map((node) => (node.id === targetNodeId ? { ...node, type: CanvasNodeType.Text, metadata: { ...node.metadata, content: text, status: NODE_STATUS_LOADING } } : node)));
-                            },
-                            { signal: controller.signal },
-                        )
-                            .then((answer) => ({ nodeId: targetNodeId, content: answer || localStreamed }))
-                            .finally(() => {
-                                if (targetNodeId !== nodeId) finishGenerationRequest(targetNodeId, controller);
-                            });
-                    }),
-                );
-                if (controller.signal.aborted) return;
-                const answerByNodeId = new Map(answers.map((item) => [item.nodeId, item.content]));
-                setNodes((prev) =>
-                    prev.map((node) =>
-                        childIds.includes(node.id)
-                            ? { ...node, metadata: { ...node.metadata, content: answerByNodeId.get(node.id) || streamed, status: NODE_STATUS_SUCCESS } }
-                            : node.id === nodeId && isConfigNode
-                              ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } }
-                              : node.id === nodeId && !editingTextNode
-                                ? {
-                                      ...node,
-                                      type: CanvasNodeType.Text,
-                                      title: prompt.slice(0, 32) || "Generated Text",
-                                      metadata: { ...node.metadata, content: answerByNodeId.get(node.id) || streamed, model: generationConfig.model, reasoningEffort: generationConfig.reasoningEffort, status: NODE_STATUS_SUCCESS },
-                                  }
-                                : node,
-                    ),
-                );
-            } catch (error) {
-                if (runController.signal.aborted || isGenerationCanceled(error)) return;
-                terminalStatus = "failed";
-                const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
-                message.error(errorDetails);
-                setNodes((prev) =>
-                    prev.map((node) => (node.id === nodeId || pendingChildIds.includes(node.id) ? (node.id === nodeId && !markSourceStatus ? node : { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails } }) : node)),
-                );
-            } finally {
-                finishGenerationController(runController, terminalStatus);
-                setRunningNodeId(null);
-            }
-        },
-        [effectiveConfig, finishGenerationController, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, projectId, startGenerationRequest, t],
-    );
-    useEffect(() => {
-        generateNodeRef.current = handleGenerateNode;
-    }, [handleGenerateNode]);
-
-    const handlePreviewGeneration = useCallback(
-        async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => {
-            const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
-            const generationConfig = buildGenerationConfig(effectiveConfig, sourceNode, mode);
-            if (!isAiConfigReady(generationConfig, generationConfig.model)) {
-                openConfigDialog(true);
-                return;
-            }
-            try {
-                const request = { nodeId, mode, prompt };
-                const preview = await buildCanvasGenerationPreview({ ...request, nodes: nodesRef.current, connections: connectionsRef.current, config: effectiveConfig });
-                setGenerationPreviewRequest(request);
-                setGenerationPreview(preview);
-            } catch (error) {
-                message.error(error instanceof Error ? error.message : t("canvas.generationPreview.failed"));
-            }
-        },
-        [effectiveConfig, isAiConfigReady, message, openConfigDialog, t],
-    );
-
-    const handleRetryNode = useCallback(
-        async (node: CanvasNodeData, imageId?: string) => {
-            const { setNodes } = generationWriters(projectId);
-            const transfer = useVideoDeliveries.getState()[videoDeliveryKey(projectId, node.id)];
-            if (transfer) { transfer.retry?.(); return; }
-            if (node.type === CanvasNodeType.Video && activeGenerationIds(projectId).has(node.id)) return;
-            const videoRetry = node.type === CanvasNodeType.Video ? node.metadata?.videoRetry : undefined;
-            if (node.type === CanvasNodeType.Video && !videoRetry) {
-                message.warning(t("canvas.videoRetryUnavailable"));
-                return;
-            }
-            const sourceNode = findRetrySourceNode(node.id, nodesRef.current, connectionsRef.current) || node;
-            const savedImageMetadata = node.type === CanvasNodeType.Image ? node.metadata : undefined;
-            const hasSavedImageMetadata = Boolean(savedImageMetadata?.generationType);
-            const generationConfig =
-                videoRetry ? { ...effectiveConfig, ...videoRetry.options } :
-                hasSavedImageMetadata && savedImageMetadata
-                    ? {
-                          ...effectiveConfig,
-                          model: savedImageMetadata.model || effectiveConfig.imageModel || effectiveConfig.model,
-                          quality: savedImageMetadata.quality || effectiveConfig.quality,
-                          size: savedImageMetadata.size || effectiveConfig.size,
-                          background: savedImageMetadata.background ?? effectiveConfig.background,
-                          count: "1",
-                      }
-                    : { ...buildGenerationConfig(effectiveConfig, sourceNode, node.type === CanvasNodeType.Text ? "text" : node.type === CanvasNodeType.Video ? "video" : node.type === CanvasNodeType.Audio ? "audio" : "image"), count: "1" };
-            if (!isAiConfigReady(generationConfig, generationConfig.model)) {
-                openConfigDialog(true);
-                return;
-            }
-
-            let context: Awaited<ReturnType<typeof hydrateNodeGenerationContext>> | null = null;
-            if (!hasSavedImageMetadata && !videoRetry) {
-                try {
-                    const includeAllConnected = node.type === CanvasNodeType.Video && await shouldIncludeAllVideoReferences(generationConfig);
-                    const retryPrompt = (includeAllConnected ? sourceNode.metadata?.composerContent : "") || sourceNode.metadata?.prompt || node.metadata?.prompt || "";
-                    context = await hydrateNodeGenerationContext(buildNodeGenerationContext(sourceNode.id, nodesRef.current, connectionsRef.current, retryPrompt, includeAllConnected));
-                } catch (error) {
-                    message.error(error instanceof Error ? error.message : t("canvas.projectPage.generationFailed"));
-                    return;
-                }
-            }
-            const prompt = (videoRetry?.prompt ?? (savedImageMetadata?.prompt || context?.prompt || "")).trim();
-            if (!prompt && !videoRetry) {
-                message.warning(t("canvas.projectPage.retryPromptMissing"));
-                return;
-            }
-            const generationType = savedImageMetadata?.generationType;
-            const useReferenceImages = generationType ? generationType === "edit" : Boolean(context?.referenceImages.length);
-            const retryReferenceImages =
-                hasSavedImageMetadata && savedImageMetadata ? await resolveMetadataReferences(savedImageMetadata) : useReferenceImages ? (context?.referenceImages.length ? context.referenceImages : sourceNodeReferenceImages(sourceNode)) : [];
-            if (useReferenceImages && !retryReferenceImages) {
-                message.error(t("canvas.projectPage.referenceMissing"));
-                setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: item.metadata?.content ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: item.metadata?.content ? undefined : t("canvas.projectPage.referenceMissing"), images: item.metadata?.images?.map((image) => (image.id === imageId ? { ...image, status: NODE_STATUS_ERROR, errorDetails: t("canvas.projectPage.referenceMissing") } : image)) } } : item)));
-                return;
-            }
-            const retryImages = retryReferenceImages || [];
-
-            setRunningNodeId(node.id);
-            setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined, images: item.metadata?.images?.map((image) => (image.id === imageId ? { ...image, status: NODE_STATUS_LOADING, errorDetails: undefined } : image)) } } : item)));
-            const controller = startGenerationRequest(node.id, sourceNode.id, node.id);
-            let terminalStatus: CanvasGenerationTerminalStatus = "completed";
-
-            try {
-                if (node.type === CanvasNodeType.Text) {
-                    if (!context) return;
-                    let streamed = "";
-                    const answer = await requestImageQuestion(
-                        generationConfig,
-                        buildNodeResponseMessages({ ...context, prompt }),
-                        (text) => {
-                            streamed = text;
-                            setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: text, status: NODE_STATUS_LOADING } } : item)));
-                        },
-                        { signal: controller.signal },
-                    );
-                    setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: answer || streamed, prompt, status: NODE_STATUS_SUCCESS } } : item)));
-                    return;
-                }
-                if (node.type === CanvasNodeType.Video) {
-                    if (!videoRetry) return;
-                    const workflowId = resolveModelWorkflowId(generationConfig, generationConfig.model) || undefined;
-                    const preset = workflowId ? await getComfyWorkflowPreset(workflowId) : null;
-                    if (workflowId !== videoRetry.workflowId || (workflowId && (!preset || preset.updatedAt !== videoRetry.workflowUpdatedAt))) throw new Error(t("canvas.videoRetryUnavailable"));
-                    if (controller.signal.aborted) return;
-                    const taskId = generationTaskIdsRef.current.get(controller);
-                    const deliveryId = nanoid();
-                    setNodes((items) => items.map((item) => item.id === node.id ? { ...item, metadata: { ...item.metadata, videoRetry: { ...videoRetry, deliveryId, taskId }, comfyVideoJob: undefined } } : item));
-                    const delivery = createVideoDelivery(projectId, node.id, (video) => deliverVideoNodes(projectId, (prev) =>
-                        prev.map((item) => item.id === node.id && item.metadata?.videoRetry?.deliveryId === deliveryId
-                            ? applyDeliveredVideo(item, video) : item)), taskId);
-                    try {
-                        const result = await requestVideoGeneration(generationConfig, prompt, videoRetry.images, videoRetry.videos, videoRetry.audios, {
-                            signal: controller.signal,
-                            onVideoOutput: delivery.onVideoOutput,
-                            onCancelUnconfirmed: () => {
-                                if (taskId) useGenerationTaskStore.getState().setTaskStatus(taskId, "unconfirmed");
-                                message.warning(t("canvas.videoCancelUnconfirmed"));
-                            },
-                            onVideoJob: (job) => {
-                                if (taskId) useGenerationTaskStore.getState().setTaskOutput(taskId, node.id, job.promptId);
-                                setNodes((prev) => prev.map((item) => item.id === node.id && item.metadata?.videoRetry?.deliveryId === deliveryId
-                                    ? { ...item, metadata: { ...item.metadata, comfyVideoJob: job } } : item));
-                            },
-                        });
-                        const saved = await storeGeneratedVideo(result);
-                        if (controller.signal.aborted) return delivery.cancel();
-                        delivery.succeed(saved);
-                    } catch (error) {
-                        if (controller.signal.aborted) delivery.cancel();
-                        else delivery.fail();
-                        throw error;
-                    }
-                    return;
-                }
-                if (node.type === CanvasNodeType.Audio) {
-                    const audio = await storeGeneratedAudio(await requestAudioGeneration(generationConfig, prompt, { signal: controller.signal }), generationConfig.audioFormat);
-                    setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, ...audioMetadata(audio), prompt, ...buildAudioGenerationMetadata(generationConfig) } } : item)));
-                    return;
-                }
-
-                const image = useReferenceImages
-                    ? await requestEdit(generationConfig, prompt, retryImages, undefined, { signal: controller.signal }).then((items) => items[0])
-                    : await requestGeneration(generationConfig, prompt, { signal: controller.signal }).then((items) => items[0]);
-                const uploadedImage = await uploadImage(image.dataUrl);
-                const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
-                const retryImage: CanvasNodeImage = {
-                    id: imageId || node.metadata?.primaryImageId || nanoid(),
-                    status: NODE_STATUS_SUCCESS,
-                    content: uploadedImage.url,
-                    storageKey: uploadedImage.storageKey,
-                    naturalWidth: uploadedImage.width,
-                    naturalHeight: uploadedImage.height,
-                    bytes: uploadedImage.bytes,
-                    mimeType: uploadedImage.mimeType,
-                };
-                const generationMetadata = savedImageMetadata?.generationType
-                    ? {
-                          generationType: savedImageMetadata.generationType,
-                          model: generationConfig.model,
-                          size: generationConfig.size,
-                          quality: generationConfig.quality,
-                          ...(generationConfig.background ? { background: generationConfig.background } : {}),
-                          count: savedImageMetadata.count || 1,
-                          references: savedImageMetadata.references,
-                      }
-                    : buildImageGenerationMetadata(useReferenceImages ? "edit" : "generation", generationConfig, 1, retryImages);
-                setNodes((prev) =>
-                    prev.map((item) => {
-                        if (item.id !== node.id) return item;
-                        const makePrimary = !imageId || !item.metadata?.content;
-                        const edge = imageId ? Math.max(item.width, item.height) : 0;
-                        const imageSize = imageId && item.metadata?.freeResize ? { width: item.width, height: item.height } : imageId ? fitNodeSize(uploadedImage.width, uploadedImage.height, edge, edge) : fitNodeSize(uploadedImage.width, uploadedImage.height, imageConfig.width, imageConfig.height);
-                        return {
-                            ...item,
-                            type: CanvasNodeType.Image,
-                            ...(makePrimary ? { width: imageSize.width, height: imageSize.height, ...(imageId ? { position: { x: item.position.x + item.width / 2 - imageSize.width / 2, y: item.position.y + item.height / 2 - imageSize.height / 2 } } : {}) } : {}),
-                            metadata: {
-                                ...item.metadata,
-                                ...(makePrimary ? imageMetadata(uploadedImage) : { status: NODE_STATUS_SUCCESS }),
-                                images: item.metadata?.images?.map((current) => (current.id === retryImage.id ? retryImage : current)),
-                                primaryImageId: makePrimary ? retryImage.id : item.metadata?.primaryImageId,
-                                history: [
-                                    ...(item.metadata?.history || []),
-                                    ...(makePrimary && item.metadata?.content
-                                        ? [{ content: item.metadata.content, storageKey: item.metadata.storageKey, mimeType: item.metadata.mimeType, createdAt: new Date().toISOString() }]
-                                        : []),
-                                ].slice(-8),
-                                prompt,
-                                ...generationMetadata,
-                            },
-                        };
-                    }),
-                );
-            } catch (error) {
-                if (controller.signal.aborted || isGenerationCanceled(error)) return;
-                terminalStatus = "failed";
-                const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
-                message.error(errorDetails);
-                setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: item.type !== CanvasNodeType.Video && item.metadata?.content ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails, images: item.metadata?.images?.map((image) => (image.id === imageId ? { ...image, status: NODE_STATUS_ERROR, errorDetails } : image)) } } : item)));
-            } finally {
-                finishGenerationRequest(node.id, controller, terminalStatus);
-                setRunningNodeId(null);
-            }
-        },
-        [effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, projectId, startGenerationRequest, t],
-    );
-
     const deleteBatchImage = useCallback((nodeId: string, imageId: string) => {
         const node = nodesRef.current.find((item) => item.id === nodeId);
         if ((node?.metadata?.images?.length || 0) <= 2) setExpandedImageNodeId(null);
@@ -3337,17 +2126,6 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         setCanvasDiagnostics(null);
     }, [canvasDiagnostics, message, setConnections, setNodes, t]);
 
-    // The store guards pending disk writes; this covers a viewport change still waiting to be queued.
-    useEffect(() => {
-        const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-            if (!viewportSaveTimerRef.current) return;
-            event.preventDefault();
-            event.returnValue = "";
-        };
-        window.addEventListener("beforeunload", handleBeforeUnload);
-        return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-    }, []);
-
     // Memoize every callback and render function passed to CanvasNode.
     // CanvasNode uses React.memo, but new prop references would invalidate it on every render and rerender every node
     // during click, hover, or viewport changes, which is especially expensive for Markdown. These useCallback values
@@ -3370,16 +2148,14 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     // Numbered references for the node prompt panel (图片1..N / 视频1..N / 音频1..N).
     // Uses the same resource list as generation, so what the panel shows is exactly what gets sent to the workflow.
     const buildNodeReferences = useCallback((nodeId: string) => {
-        const upstream = getGenerationResourceNodes(nodeId, nodesRef.current, connectionsRef.current);
         const counters = { image: 0, video: 0, audio: 0 };
-        return upstream.flatMap((node) => {
-            if (!node.metadata?.content) return [];
-            const kind: "image" | "video" | "audio" | null = node.type === CanvasNodeType.Video ? "video" : node.type === CanvasNodeType.Audio ? "audio" : node.type === CanvasNodeType.Image ? "image" : null;
-            if (!kind) return [];
-            counters[kind] += 1;
-            return [{ kind, index: counters[kind], url: node.metadata.content }];
+        return renderIndex.inputs(nodeId).flatMap(input => {
+            const kind = input.type;
+            const url = input.image?.dataUrl || input.video?.url || input.audio?.url;
+            if (kind === "text" || !url) return [];
+            return [{ kind, index: ++counters[kind], url }];
         });
-    }, []);
+    }, [renderIndex]);
 
     const renderNodePanel = useCallback(
         (panelNode: CanvasNodeData) =>
@@ -3388,7 +2164,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             ) : panelNode.type === CanvasNodeType.Config ? (
                 <CanvasConfigComposer
                     value={panelNode.metadata?.composerContent ?? panelNode.metadata?.prompt ?? ""}
-                    inputs={configInputsById.get(panelNode.id) || []}
+                    inputs={renderIndex.inputs(panelNode.id)}
                     onChange={(composerContent) => handleConfigNodeChange(panelNode.id, { composerContent })}
                     onClose={() => setDialogNodeId(null)}
                 />
@@ -3396,7 +2172,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 <CanvasNodePromptPanel
                     node={panelNode}
                     isRunning={runningNodeId === panelNode.id || (panelNode.type === CanvasNodeType.Video && activeVideoIds.has(panelNode.id))}
-                    mentionReferences={mentionReferencesByNodeId.get(panelNode.id) || EMPTY_REFERENCES}
+                    mentionReferences={renderIndex.mentions(panelNode)}
                     references={buildNodeReferences(panelNode.id)}
                     onPromptChange={handleNodePromptChange}
                     onConfigChange={handleConfigNodeChange}
@@ -3410,7 +2186,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     }}
                 />
             ),
-        [activeVideoIds, buildNodeReferences, configInputsById, confirmStopGeneration, handleConfigNodeChange, handleGenerateNode, handleNodePromptChange, handlePreviewGeneration, mentionReferencesByNodeId, renderPluginPanel, runningNodeId],
+        [activeVideoIds, buildNodeReferences, renderIndex, confirmStopGeneration, handleConfigNodeChange, handleGenerateNode, handleNodePromptChange, handlePreviewGeneration, renderPluginPanel, runningNodeId],
     );
 
     const renderNodeContentPanel = useCallback(
@@ -3418,7 +2194,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             <CanvasConfigNodePanel
                 node={contentNode}
                 isRunning={runningNodeId === contentNode.id}
-                inputSummary={getInputSummary(configInputsById.get(contentNode.id) || [])}
+                inputSummary={getInputSummary(renderIndex.inputs(contentNode.id))}
                 onConfigChange={handleConfigNodeChange}
                 onComposerToggle={() => setDialogNodeId((current) => (current === contentNode.id ? null : contentNode.id))}
                 onStop={confirmStopGeneration}
@@ -3432,7 +2208,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 }}
             />
         ),
-        [configInputsById, confirmStopGeneration, handleConfigNodeChange, handleGenerateNode, handlePreviewGeneration, runningNodeId],
+        [renderIndex, confirmStopGeneration, handleConfigNodeChange, handleGenerateNode, handlePreviewGeneration, runningNodeId],
     );
 
     if (!projectLoaded) return <CanvasRefreshShell />;
@@ -3516,7 +2292,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                                         from={from}
                                         to={to}
                                         active={selectedConnectionId === connection.id || relatedHighlight.connectionIds.has(connection.id)}
-                                        label={referenceLabelsByConnectionId.get(connection.id)}
+                                        label={renderIndex.label(connection)}
                                         onSelect={() => {
                                             setSelectedConnectionId(connection.id);
                                             setSelectedNodeIds(new Set());
@@ -3550,11 +2326,11 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                             isGroupDropTarget={dropTargetGroupId === node.id}
                             batchExpanded={expandedImageNodeId === node.id}
                             showImageInfo={showImageInfo}
-                            mentionReferences={mentionReferencesByNodeId.get(node.id) || EMPTY_REFERENCES}
+                            mentionReferences={node.type === CanvasNodeType.Text ? renderIndex.mentions(node) : EMPTY_REFERENCES}
                             pluginHost={pluginHost}
                             registryVersion={nodeRegistryVersion}
-                            renderPanel={renderNodePanel}
-                            renderNodeContent={renderNodeContentPanel}
+                            renderPanel={dialogNodeId === node.id ? renderNodePanel : undefined}
+                            renderNodeContent={node.type === CanvasNodeType.Config ? renderNodeContentPanel : undefined}
                             onMouseDown={handleNodeMouseDown}
                             onSelectCapture={handleNodeSelectCapture}
                             onHoverStart={handleNodeHoverStart}
@@ -3732,19 +2508,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
                 <CanvasNodeInfoModal node={infoNode} open={Boolean(infoNode)} onClose={() => setInfoNodeId(null)} />
                 <CanvasPluginManagerModal open={pluginManagerOpen} onClose={() => setPluginManagerOpen(false)} />
-                <CanvasGenerationPreviewModal
-                    data={generationPreview}
-                    onClose={() => {
-                        setGenerationPreview(null);
-                        setGenerationPreviewRequest(null);
-                    }}
-                    onConfirm={() => {
-                        const request = generationPreviewRequest;
-                        setGenerationPreview(null);
-                        setGenerationPreviewRequest(null);
-                        if (request) void handleGenerateNode(request.nodeId, request.mode, request.prompt, generationPreview?.confirmedReferences);
-                    }}
-                />
+                <CanvasGenerationPreviewModal data={generationPreview} onClose={closePreview} onConfirm={confirmPreview} />
 
                 {cropNode?.metadata?.content ? <CanvasNodeCropDialog dataUrl={cropNode.metadata.content} open={Boolean(cropNode)} onClose={() => setCropNodeId(null)} onConfirm={(crop) => void cropImageNode(cropNode!, crop)} /> : null}
 
@@ -3864,68 +2628,4 @@ function assetToInsertPayload(asset: Asset): InsertAssetPayload {
     if (asset.kind === "video") return { kind: "video", url: asset.data.url, storageKey: asset.data.storageKey, title: asset.title, width: asset.data.width, height: asset.data.height };
     if (asset.kind === "audio") return { kind: "audio", url: asset.data.url, storageKey: asset.data.storageKey, title: asset.title };
     return { kind: "image", dataUrl: asset.data.dataUrl, storageKey: asset.data.storageKey, title: asset.title };
-}
-
-// Snap a dragged group to the edges/centers of other nodes and return the guides to draw.
-function computeAlignmentSnap(nodes: CanvasNodeData[], movedIds: Set<string>, rawDx: number, rawDy: number, tolerance: number) {
-    const moved = nodes.filter((node) => movedIds.has(node.id));
-    if (!moved.length) return { dx: rawDx, dy: rawDy, guidesX: [] as number[], guidesY: [] as number[] };
-    const others = nodes.filter((node) => !movedIds.has(node.id));
-    const bbox = {
-        left: Math.min(...moved.map((node) => node.position.x)),
-        right: Math.max(...moved.map((node) => node.position.x + node.width)),
-        top: Math.min(...moved.map((node) => node.position.y)),
-        bottom: Math.max(...moved.map((node) => node.position.y + node.height)),
-    };
-    const candidatesX = [bbox.left, (bbox.left + bbox.right) / 2, bbox.right];
-    const candidatesY = [bbox.top, (bbox.top + bbox.bottom) / 2, bbox.bottom];
-    const otherXs: number[] = [];
-    const otherYs: number[] = [];
-    others.forEach((other) => {
-        otherXs.push(other.position.x, other.position.x + other.width / 2, other.position.x + other.width);
-        otherYs.push(other.position.y, other.position.y + other.height / 2, other.position.y + other.height);
-    });
-    let bestDx = 0;
-    let bestDistX = tolerance + 1;
-    let bestDy = 0;
-    let bestDistY = tolerance + 1;
-    otherXs.forEach((target) => {
-        candidatesX.forEach((candidate) => {
-            const dist = target - candidate;
-            if (Math.abs(dist) < bestDistX) {
-                bestDistX = Math.abs(dist);
-                bestDx = dist;
-            }
-        });
-    });
-    otherYs.forEach((target) => {
-        candidatesY.forEach((candidate) => {
-            const dist = target - candidate;
-            if (Math.abs(dist) < bestDistY) {
-                bestDistY = Math.abs(dist);
-                bestDy = dist;
-            }
-        });
-    });
-    const applyX = bestDistX <= tolerance;
-    const applyY = bestDistY <= tolerance;
-    const snappedX = candidatesX.map((value) => value + (applyX ? bestDx : 0));
-    const snappedY = candidatesY.map((value) => value + (applyY ? bestDy : 0));
-    const guidesX = applyX ? Array.from(new Set(otherXs.filter((target) => snappedX.some((value) => Math.abs(value - target) < 0.5)))) : [];
-    const guidesY = applyY ? Array.from(new Set(otherYs.filter((target) => snappedY.some((value) => Math.abs(value - target) < 0.5)))) : [];
-    return { dx: rawDx + (applyX ? bestDx : 0), dy: rawDy + (applyY ? bestDy : 0), guidesX, guidesY };
-}
-
-// Browser notification for finished generation tasks (permission requested on first finish).
-function notifyGeneration(title: string, body: string) {
-    if (typeof Notification === "undefined") return;
-    if (Notification.permission === "granted") {
-        try {
-            new Notification(title, { body });
-        } catch {
-            // Notifications may be blocked by the platform; ignore.
-        }
-    } else if (Notification.permission === "default") {
-        void Notification.requestPermission();
-    }
 }

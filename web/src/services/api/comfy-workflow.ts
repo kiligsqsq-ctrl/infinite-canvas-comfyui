@@ -1,6 +1,7 @@
 import axios from "axios";
 
-import { getH3PromptEnhancedReferences, h3ReferenceKinds, isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
+import { planWorkflowReferences } from "@/lib/canvas/comfy-reference-plan";
+import { validateWorkflowMapping } from "@/lib/canvas/comfy-workflow-mapping";
 import { isComfyFrameCountInput } from "@/lib/canvas/comfy-workflow-bindings";
 import { videoPresetSize } from "@/lib/canvas/video-preset-size";
 import { isDesktopRuntime, isLocalMediaTarget, localMediaPlaybackUrl } from "@/lib/desktop-runtime";
@@ -21,7 +22,10 @@ export type ComfyMediaReference = {
     blob?: Blob;
 };
 
+export type ComfyVideoJob = { promptId: string; origin: string; servicePath?: string; outputNodeId?: string };
+
 type RunComfyWorkflowArgs = {
+    workflowUpdatedAt?: string;
     workflowId: string;
     capability: Exclude<ModelCapability, "text">;
     config: AiConfig;
@@ -32,7 +36,7 @@ type RunComfyWorkflowArgs = {
     params?: Record<string, unknown>;
     signal?: AbortSignal;
     onVideoOutput?: (output: ComfyVideoOutput) => void;
-    onVideoJob?: (job: { promptId: string; origin: string }) => void;
+    onVideoJob?: (job: ComfyVideoJob) => void;
     onCancelUnconfirmed?: (promptId: string) => void;
 };
 
@@ -72,26 +76,21 @@ export async function checkComfyWorkflowCompatibility(baseUrl: string, apiKey: s
     return { requiredNodeTypes, missingNodeTypes: requiredNodeTypes.filter((nodeType) => !installedNodeTypes.has(nodeType)) };
 }
 
-export async function runComfyWorkflow({ workflowId, capability, config, prompt, images = [], videos = [], audios = [], params = {}, signal, onVideoOutput, onVideoJob, onCancelUnconfirmed }: RunComfyWorkflowArgs): Promise<Blob> {
+export async function runComfyWorkflow({ workflowId, workflowUpdatedAt, capability, config, prompt, images = [], videos = [], audios = [], params = {}, signal, onVideoOutput, onVideoJob, onCancelUnconfirmed }: RunComfyWorkflowArgs): Promise<Blob> {
     const preset = await requireComfyWorkflowPreset(workflowId, capability);
-    const workflow = cloneWorkflow(preset.workflow);
+    if (workflowUpdatedAt && workflowUpdatedAt !== preset.updatedAt) throw new Error("工作流已更改，请重新确认映射与参考素材。");
     const mapping = preset.mapping;
+    validateWorkflowMapping(preset.workflow, mapping, capability);
+    const references = { image: images, video: videos, audio: audios };
+    const { workflow, routes } = planWorkflowReferences(preset.workflow, mapping, { image: images.length, video: videos.length, audio: audios.length });
     const comfyUrl = normalizeComfyUrl(config.baseUrl);
     const headers = bearerAuthHeaders(config.apiKey);
 
-    const h3Uploads = isH3PromptEnhancedWorkflow(workflow) ? prepareH3ReferenceUploads(workflow, { image: images, video: videos, audio: audios }) : undefined;
     try {
         await axios.get(`${comfyUrl}/system_stats`, { headers, signal });
     } catch (error) {
         const hint = isDesktopRuntime() ? "请确认服务已启动且地址可访问。" : "请确认服务已启动并允许跨域访问。";
         throw new Error(`无法连接 ComfyUI（${comfyUrl}）。${hint}${errorDetail(error)}`);
-    }
-
-    // Pre-flight check: a workflow with reference slots but zero connected media would otherwise fail inside ComfyUI
-    // with an unreadable error after all slot nodes get removed.
-    const referenceSlotCount = (mapping.imageSlots?.length || 0) + (mapping.videoSlots?.length || 0) + (mapping.audioSlots?.length || 0);
-    if (!h3Uploads && referenceSlotCount > 0 && images.length + videos.length + audios.length === 0) {
-        throw new Error(`这个工作流包含 ${referenceSlotCount} 个参考素材槽位，但本次生成没有连接任何参考素材。请先把图片/视频/音频连到生成节点上，再重新生成。`);
     }
 
     setBinding(workflow, mapping.prompt, prompt);
@@ -104,26 +103,19 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
     applyDirectSizeBindings(workflow, mapping, params);
     setBinding(workflow, mapping.seed, Math.floor(Math.random() * Number.MAX_SAFE_INTEGER));
 
-    if (h3Uploads) {
-        await Promise.all(h3Uploads.map(async ({ kind, index, value, loaders }) => {
-            const path = await uploadInput(value, kind, index, comfyUrl, headers, signal);
-            for (const loader of loaders) setBinding(workflow, loader, path);
-        }));
-    } else {
-        await applySlots(workflow, mapping.imageSlots || [], images, "image", comfyUrl, headers, signal);
-        await applySlots(workflow, mapping.videoSlots || [], videos, "video", comfyUrl, headers, signal);
-        await applySlots(workflow, mapping.audioSlots || [], audios, "audio", comfyUrl, headers, signal);
-    }
+    await Promise.all(routes.map(async ({ kind, index, loaders }) => {
+        const path = await uploadInput(references[kind][index], kind, index, comfyUrl, headers, signal);
+        for (const loader of loaders) setBinding(workflow, loader, path);
+    }));
 
-    // Submit with one automatic prune: broken output branches in the user's workflow (disconnected save nodes etc.)
-    // make ComfyUI ignore the whole prompt, so drop those branch outputs and retry once.
+    // The output branch was selected before upload. Never delete invalid inputs and resubmit a different graph.
     const outputNodeId = String(mapping.outputNodeId || "");
     const clientId = createUniqueId("canvas");
-    const submitOnce = async (candidate: ComfyWorkflow, allowPrune: boolean): Promise<string> => {
+    const submitOnce = async (): Promise<string> => {
         try {
             const response = await axios.post<{ prompt_id?: string }>(
                 `${comfyUrl}/prompt`,
-                { prompt: candidate, client_id: clientId },
+                { prompt: workflow, client_id: clientId },
                 // Let an in-flight submission return its ID so a stop can cancel exactly this job.
                 { headers: { ...headers, "Content-Type": "application/json" }, timeout: 30000 },
             );
@@ -133,11 +125,7 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
             const nodeErrors = extractNodeErrors(error);
             if (nodeErrors) {
                 const hasOutputNodeError = nodeErrors.has(outputNodeId);
-                const prunable = [...nodeErrors.entries()].filter(([nodeId]) => nodeId !== outputNodeId);
-                if (!signal?.aborted && allowPrune && prunable.length && !hasOutputNodeError) {
-                    for (const [nodeId] of prunable) delete candidate[nodeId];
-                    return submitOnce(candidate, false);
-                }
+
                 const summary = [...nodeErrors.entries()].map(([nodeId, info]) => `${nodeId}（${info.class_type || "节点"}）：${info.errors.map((item) => item.message || item.type).join("；")}`).join(" | ");
                 throw new Error(`ComfyUI 校验工作流失败：${summary}。${hasOutputNodeError ? "你的保存节点依赖不完整（常见原因：模型/LoRA 文件名与实际文件不一致、节点输入未连接），请到 ComfyUI 里修正后重新导入工作流。" : ""}`);
             }
@@ -147,13 +135,16 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
     signal?.throwIfAborted();
     const completion = capability === "video" && !config.apiKey ? listenForComfyCompletion(comfyUrl, clientId) : undefined;
     let promptId: string;
-    try { promptId = await submitOnce(workflow, !h3Uploads); }
+    try { promptId = await submitOnce(); }
     catch (error) {
         completion?.close();
         if (signal?.aborted) { onCancelUnconfirmed?.(""); signal.throwIfAborted(); }
         throw error;
     }
-    if (capability === "video") onVideoJob?.({ promptId, origin: new URL(comfyUrl).origin });
+    if (capability === "video") {
+        const service = new URL(comfyUrl);
+        onVideoJob?.({ promptId, origin: service.origin, servicePath: service.pathname, outputNodeId });
+    }
     const cancelListener = () => void cancelComfyPrompt(comfyUrl, headers, promptId).then((confirmed) => { if (!confirmed) onCancelUnconfirmed?.(promptId); });
     if (signal?.aborted) cancelListener();
     else signal?.addEventListener("abort", cancelListener, { once: true });
@@ -176,17 +167,21 @@ export async function runComfyWorkflow({ workflowId, capability, config, prompt,
     }
 }
 
-export async function recoverComfyVideo(config: AiConfig, workflowId: string, job: { promptId: string; origin: string }) {
+export async function recoverComfyVideo(config: AiConfig, workflowId: string, job: ComfyVideoJob, workflowUpdatedAt?: string) {
     const comfyUrl = normalizeComfyUrl(config.baseUrl);
-    if (new URL(comfyUrl).origin !== job.origin) throw new Error("ComfyUI 服务地址已改变，无法在此服务找回原成片。");
-    const preset = await requireComfyWorkflowPreset(workflowId, "video");
+    const service = new URL(comfyUrl);
+    if (service.origin !== job.origin || service.pathname !== (job.servicePath ?? "/")) throw new Error("ComfyUI 服务地址已改变，无法在此服务找回原成片。");
+    let outputNodeId = job.outputNodeId;
+    if (!outputNodeId) {
+        const preset = await requireComfyWorkflowPreset(workflowId, "video");
+        if (!workflowUpdatedAt || workflowUpdatedAt !== preset.updatedAt) throw new Error("原工作流已更改，无法确认原任务的输出节点。");
+        outputNodeId = preset.mapping.outputNodeId;
+    }
     const headers = bearerAuthHeaders(config.apiKey);
-    const history = (await axios.get<Record<string, { outputs?: Record<string, unknown> }>>(`${comfyUrl}/history/${encodeURIComponent(job.promptId)}`, { headers, timeout: 10000 })).data;
-    const outputs = history[job.promptId]?.outputs;
-    const preferred = findOutputFile(collectOutputFiles(outputs?.[preset.mapping.outputNodeId]), "video");
-    const fallback = preferred ?? findOutputFile(collectOutputFiles(outputs), "video");
-    if (!fallback) throw new Error("这次任务还未出片，或 ComfyUI 历史记录已清理。");
-    const query = new URLSearchParams({ filename: fallback.filename, subfolder: fallback.subfolder || "", type: fallback.type || "output" });
+    const history = (await axios.get<Record<string, HistoryEntry>>(`${comfyUrl}/history/${encodeURIComponent(job.promptId)}`, { headers, timeout: 10000 })).data;
+    const file = selectComfyOutput(history[job.promptId], outputNodeId, "video");
+    if (!file) throw new Error("没有找到可确认的成片，请检查任务状态和原输出节点。");
+    const query = new URLSearchParams({ filename: file.filename, subfolder: file.subfolder || "", type: file.type || "output" });
     const viewUrl = `${comfyUrl}/view?${query.toString()}`;
     const download = async (signal?: AbortSignal) => (await axios.get<Blob>(viewUrl, { headers, responseType: "blob", signal })).data;
     return { playbackUrl: config.apiKey ? undefined : localMediaPlaybackUrl(viewUrl), download };
@@ -205,24 +200,14 @@ function normalizeComfyUrl(baseUrl: string) {
     return comfyUrl;
 }
 
-function cloneWorkflow(workflow: ComfyWorkflow): ComfyWorkflow {
-    return typeof structuredClone === "function" ? structuredClone(workflow) : (JSON.parse(JSON.stringify(workflow)) as ComfyWorkflow);
-}
-
 function setBinding(workflow: ComfyWorkflow, binding: ComfyInputBinding | undefined, value: unknown) {
     if (!binding || value === undefined) return;
     const node = workflow[binding.nodeId];
     if (!node?.inputs) throw new Error(`映射节点 ${binding.nodeId} 不存在`);
-    node.inputs[binding.inputName] = value;
-}
-
-function removeNodeAndReferences(workflow: ComfyWorkflow, nodeId: string) {
-    delete workflow[nodeId];
-    for (const node of Object.values(workflow)) {
-        for (const [name, value] of Object.entries(node.inputs || {})) {
-            if (Array.isArray(value) && String(value[0]) === String(nodeId)) delete node.inputs[name];
-        }
+    if (!Object.hasOwn(node.inputs, binding.inputName) || Array.isArray(node.inputs[binding.inputName])) {
+        throw new Error(`节点 ${binding.nodeId} 的 ${binding.inputName} 不是可直接写入的参数，请重新识别工作流或选择上游参数。`);
     }
+    node.inputs[binding.inputName] = value;
 }
 
 function applyCustomDimensions(workflow: ComfyWorkflow, binding: ComfyInputBinding | undefined, value: string) {
@@ -247,7 +232,9 @@ function applyCustomDimensions(workflow: ComfyWorkflow, binding: ComfyInputBindi
             }
         }
     }
-    if (replaced) delete workflow[sourceNodeId];
+    if (replaced && !Object.values(workflow).some(node => Object.values(node.inputs).some(value => Array.isArray(value) && String(value[0]) === sourceNodeId))) {
+        delete workflow[sourceNodeId];
+    }
     return replaced;
 }
 
@@ -314,41 +301,6 @@ function setRatioBinding(workflow: ComfyWorkflow, binding: ComfyInputBinding | u
 
 type ComfyNodeErrors = Map<string, { class_type?: string; errors: Array<{ message?: string; type?: string }> }>;
 
-function prepareH3ReferenceUploads(workflow: ComfyWorkflow, references: Record<(typeof h3ReferenceKinds)[number], Array<Blob | string | ComfyMediaReference>>) {
-    const { slots, error, workflow: normalizedWorkflow } = getH3PromptEnhancedReferences(workflow);
-    if (error) throw new Error(`MiniMax-H3 提示词强化工作流的参考映射有误：${error}。请在 ComfyUI 中检查参考连线后重新导出 API 工作流。`);
-    if (h3ReferenceKinds.some((kind) => slots[kind].length) && !h3ReferenceKinds.some((kind) => references[kind].length)) {
-        throw new Error("当前 MiniMax-H3 提示词强化工作流需要参考素材。请把要用的素材连到生成节点后再生成。");
-    }
-    Object.assign(workflow, normalizedWorkflow);
-    const unusedLoaders = new Set<string>();
-    const uploads = h3ReferenceKinds.flatMap((kind) => {
-        const values = references[kind];
-        if (values.length > slots[kind].length) {
-            throw new Error(`当前工作流最多支持 ${slots[kind].length} 个${kindLabel(kind)}参考，实际收到 ${values.length} 个`);
-        }
-        for (const slot of slots[kind].slice(values.length)) {
-            for (const binding of slot.inputs) delete workflow[binding.nodeId].inputs[binding.inputName];
-            for (const loader of slot.loaders) unusedLoaders.add(loader.nodeId);
-            for (const bridgeId of slot.bridges) {
-                if (workflow[bridgeId].inputs["保存视频"] !== false) throw new Error(`未使用的合并节点 ${bridgeId} 启用了保存视频，无法安全裁剪。`);
-                unusedLoaders.add(bridgeId);
-            }
-        }
-        return values.map((value, index) => ({ kind, index, value, loaders: slots[kind][index].loaders }));
-    });
-    for (const [nodeId, node] of Object.entries(workflow)) {
-        if (unusedLoaders.has(nodeId)) continue;
-        for (const [inputName, value] of Object.entries(node.inputs)) {
-            if (Array.isArray(value) && value.length === 2 && typeof value[1] === "number" && unusedLoaders.has(String(value[0]))) {
-                throw new Error(`未使用的参考素材还连接到节点 ${nodeId} 的 ${inputName}。请检查工作流连线，避免沿用旧素材。`);
-            }
-        }
-    }
-    for (const nodeId of unusedLoaders) delete workflow[nodeId];
-    return uploads;
-}
-
 function extractNodeErrors(error: unknown): ComfyNodeErrors | null {
     const data = (error as { response?: { data?: unknown } })?.response?.data;
     if (!data || typeof data !== "object") return null;
@@ -364,45 +316,6 @@ function extractNodeErrors(error: unknown): ComfyNodeErrors | null {
         map.set(nodeId, { class_type: typeof record.class_type === "string" ? record.class_type : undefined, errors });
     }
     return map.size ? map : null;
-}
-
-async function applySlots(
-    workflow: ComfyWorkflow,
-    bindings: ComfyInputBinding[],
-    values: Array<Blob | string | ComfyMediaReference>,
-    kind: "image" | "video" | "audio",
-    comfyUrl: string,
-    headers: Record<string, string>,
-    signal?: AbortSignal,
-) {
-    if (values.length > bindings.length) throw new Error(`当前工作流最多支持 ${bindings.length} 个${kindLabel(kind)}参考，实际收到 ${values.length} 个`);
-    const paths = await Promise.all(values.map((value, index) => uploadInput(value, kind, index, comfyUrl, headers, signal)));
-    bindings.forEach((binding, index) => {
-        if (paths[index]) setBinding(workflow, binding, paths[index]);
-    });
-    // Remove unused slot loaders together with nodes that only live off them (e.g. the resize chain in front of
-    // each reference input); removing loaders alone leaves dangling resizers that fail ComfyUI validation.
-    const unusedNodeIds = new Set(bindings.filter((_, index) => !paths[index]).map((binding) => String(binding.nodeId)));
-    if (unusedNodeIds.size) removeSlotNodesWithDependents(workflow, unusedNodeIds);
-}
-
-function removeSlotNodesWithDependents(workflow: ComfyWorkflow, loaderIds: Set<string>) {
-    const toRemove = new Set(loaderIds);
-    let changed = true;
-    while (changed) {
-        changed = false;
-        for (const [nodeId, node] of Object.entries(workflow)) {
-            if (toRemove.has(nodeId)) continue;
-            const linkInputs = Object.values(node.inputs || {}).filter((input): input is unknown[] => Array.isArray(input) && input.length === 2 && typeof input[1] === "number");
-            if (!linkInputs.length) continue;
-            const onlyFromRemoving = linkInputs.every((input) => toRemove.has(String(input[0])));
-            if (onlyFromRemoving) {
-                toRemove.add(nodeId);
-                changed = true;
-            }
-        }
-    }
-    for (const nodeId of toRemove) removeNodeAndReferences(workflow, nodeId);
 }
 
 const inputCache = new Map<string, { name: string; subfolder?: string }>();
@@ -524,15 +437,9 @@ async function waitForComfyOutput(comfyUrl: string, headers: Record<string, stri
         const entry = history[promptId] as Record<string, unknown> | undefined;
         if (entry) {
             const status = entry.status as { status_str?: string; completed?: boolean; messages?: unknown[] } | undefined;
-            if (status?.status_str === "error") throw new Error(`ComfyUI 执行失败：${historyError(status.messages)}`);
             const outputs = entry.outputs as Record<string, unknown> | undefined;
-            const output = outputs?.[outputNodeId];
-            const files = collectOutputFiles(output);
-            const file = findOutputFile(files, capability);
+            const file = selectComfyOutput({ status, outputs }, outputNodeId, capability);
             if (file) return file;
-            // The mapped output node may be disabled/bypassed; fall back to any output file the job produced.
-            const fallbackFile = findOutputFile(collectOutputFiles(outputs), capability);
-            if (fallbackFile) return fallbackFile;
             if (status?.completed === true || status?.status_str === "success") {
                 const summary = Object.entries(outputs || {})
                     .map(([nodeId, value]) => {
@@ -565,6 +472,27 @@ async function waitForComfyOutput(comfyUrl: string, headers: Record<string, stri
     }
 }
 
+type HistoryEntry = {
+    status?: { completed?: boolean; status_str?: string; messages?: unknown[] };
+    outputs?: Record<string, unknown>;
+};
+
+export function selectComfyOutput(entry: HistoryEntry | undefined, outputNodeId: string, capability: Exclude<ModelCapability, "text">) {
+    const status = entry?.status;
+    if (status?.status_str === "error") throw new Error(`ComfyUI 执行失败：${historyError(status.messages)}`);
+    if (!entry?.outputs || status?.completed === false || (status?.status_str && status.status_str !== "success")) return null;
+    const selected = findOutputFile(collectOutputFiles(entry.outputs[outputNodeId]), capability);
+    if (selected) return selected;
+    // A mapped PNG preview can accompany a single final video. Never guess between branches.
+    if (!(status?.completed || status?.status_str === "success")) return null;
+    const candidates = collectOutputFiles(entry.outputs)
+        .map((item) => findOutputFile([item], capability))
+        .filter((file): file is ComfyOutputFile => !!file && file.type === "output");
+    const unique = new Map(candidates.map(file => [JSON.stringify([file.subfolder, file.filename]), file]));
+    if (unique.size > 1) throw new Error(`输出节点 ${outputNodeId} 没有返回目标文件，其他分支有多个结果，请重新指定输出节点。`);
+    return candidates[0] ?? null;
+}
+
 function collectOutputFiles(output: unknown): unknown[] {
     const files: unknown[] = [];
     const visit = (value: unknown) => {
@@ -587,13 +515,13 @@ function collectOutputFiles(output: unknown): unknown[] {
 function findOutputFile(files: unknown[], capability: Exclude<ModelCapability, "text">): ComfyOutputFile | null {
     const candidates = files.filter((file): file is ComfyOutputFile => Boolean(file && typeof file === "object" && "filename" in file && typeof (file as ComfyOutputFile).filename === "string"));
     if (capability === "image") {
-        return candidates.find((file) => /\.(png|jpe?g|bmp|webp|gif|avif|tiff?)(\?.*)?$/i.test(file.filename)) ?? candidates[0] ?? null;
+        return candidates.find((file) => /\.(png|jpe?g|bmp|webp|gif|avif|tiff?)(\?.*)?$/i.test(file.filename)) ?? null;
     }
     const pattern = capability === "audio"
         ? /\.(mp3|wav|flac|ogg|opus|m4a|aac|aiff?|wma)(\?.*)?$/i
         : /\.(mp4|mov|webm|mkv|m4v|avi|mpg|mpeg|gif)(\?.*)?$/i;
     return candidates.find((file) => pattern.test(file.filename))
-        ?? candidates.find((file) => typeof file.format === "string" && file.format.toLowerCase().startsWith(`${capability}/`))
+        ?? candidates.find((file) => !/\.[a-z0-9]+$/i.test(file.filename) && typeof file.format === "string" && file.format.toLowerCase().startsWith(`${capability}/`))
         ?? null;
 }
 
@@ -651,9 +579,8 @@ function delay(ms: number, signal?: AbortSignal, subscribe?: (wake: () => void) 
 
 function extensionFor(name: string, type: string, fallback: string) {
     const existing = name.match(/\.([a-z0-9]{1,8})$/i);
-    if (existing) return `.${existing[1].toLowerCase()}`;
     const byMime: Record<string, string> = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm", "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/flac": ".flac", "audio/ogg": ".ogg" };
-    return byMime[type.toLowerCase()] || fallback;
+    return byMime[type.split(";")[0].toLowerCase()] || (existing ? `.${existing[1].toLowerCase()}` : fallback);
 }
 
 function createUniqueId(prefix: string) {

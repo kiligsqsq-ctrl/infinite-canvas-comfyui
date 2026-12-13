@@ -2,7 +2,8 @@ import { create } from "zustand";
 import { videoMetadata } from "@/lib/canvas/canvas-node-factory";
 import { replaceVideoContent } from "@/lib/canvas/video-node-result";
 import type { ComfyVideoOutput } from "@/services/api/comfy-workflow";
-import { uploadMediaFile, type UploadedFile } from "@/services/file-storage";
+import type { UploadedFile } from "@/services/file-storage";
+import { storeGeneratedVideo } from "@/services/api/video";
 import type { CanvasConnection, CanvasNodeData } from "@/types/canvas";
 import { recoverComfyVideo } from "@/services/api/comfy-workflow";
 import { resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
@@ -89,7 +90,7 @@ export function createVideoDelivery(projectId: string, nodeId: string, finish: (
         set({ playbackUrl: output.playbackUrl, status: "failed", retry: () => {
             if (!output || useVideoDeliveries.getState()[key]?.status !== "failed") return;
             set({ playbackUrl: output.playbackUrl, status: "saving" });
-            void output.download().then((blob) => uploadMediaFile(blob, "video")).then(succeed, fail);
+            void output.download().then((blob) => storeGeneratedVideo({ blob })).then(succeed, fail);
         } });
     };
     return { succeed, fail, cancel, onVideoOutput: (value: ComfyVideoOutput) => {
@@ -118,10 +119,10 @@ export async function recoverTaskVideo(projectId: string, node: CanvasNodeData, 
         if (task) registry.setTaskStatus(task.id, "completed");
     });
     try {
-        const output = await recoverComfyVideo(resolveModelRequestConfig(config, retry.options.model), retry.workflowId, job);
+        const output = await recoverComfyVideo(resolveModelRequestConfig(config, retry.options.model), retry.workflowId, job, retry.workflowUpdatedAt);
         const current = useCanvasStore.getState().openProject(projectId)?.nodes.find((item) => item.id === node.id);
         if (current?.metadata?.comfyVideoJob?.promptId !== job.promptId || current.metadata.videoRetry?.deliveryId !== retry.deliveryId) return;
         delivery.onVideoOutput(output);
-        delivery.succeed(await uploadMediaFile(await output.download(), "video"));
+        delivery.succeed(await storeGeneratedVideo({ blob: await output.download() }));
     } catch (error) { delivery.fail(); throw error; }
 }

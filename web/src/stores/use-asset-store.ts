@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 
 import { nanoid } from "nanoid";
-import { localForageStorage } from "@/lib/localforage-storage";
+import { primaryLocalForageStorage } from "@/lib/localforage-storage";
 import { resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { resolveMediaUrl } from "@/services/file-storage";
 
@@ -28,6 +28,7 @@ type AssetBase<T extends AssetKind> = {
 
 type AssetStore = {
     hydrated: boolean;
+    storageError: boolean;
     assets: Asset[];
     addAsset: (asset: Omit<Asset, "id" | "createdAt" | "updatedAt">) => string;
     updateAsset: (id: string, patch: Partial<Omit<Asset, "id" | "createdAt">>) => void;
@@ -37,9 +38,11 @@ type AssetStore = {
 
 const ASSET_STORE_KEY = "infinite-canvas:asset_store";
 
+let writable = false;
 const assetStorage: PersistStorage<AssetStore> = {
     getItem: async (name) => {
-        const value = await localForageStorage.getItem(name);
+        writable = false;
+        const value = (await primaryLocalForageStorage.getItem(name)) ?? window.localStorage.getItem(name);
         if (!value) return null;
         const parsed = JSON.parse(value) as StorageValue<AssetStore>;
         parsed.state.assets = await Promise.all(
@@ -60,14 +63,23 @@ const assetStorage: PersistStorage<AssetStore> = {
         );
         return parsed;
     },
-    setItem: (name, value) => localForageStorage.setItem(name, JSON.stringify(value)),
-    removeItem: (name) => localForageStorage.removeItem(name),
+    async setItem(name, value) {
+        if (!writable) return;
+        try {
+            await primaryLocalForageStorage.setItem(name, JSON.stringify(value));
+        } catch {
+            writable = false;
+            useAssetStore.setState({ storageError: true });
+        }
+    },
+    removeItem: (name) => primaryLocalForageStorage.removeItem(name),
 };
 
 export const useAssetStore = create<AssetStore>()(
     persist(
         (set) => ({
             hydrated: false,
+            storageError: false,
             assets: [],
             addAsset: (asset) => {
                 const now = new Date().toISOString();
@@ -87,8 +99,9 @@ export const useAssetStore = create<AssetStore>()(
             name: ASSET_STORE_KEY,
             storage: assetStorage,
             partialize: (state) => ({ assets: state.assets }) as StorageValue<AssetStore>["state"],
-            onRehydrateStorage: () => () => {
-                useAssetStore.setState({ hydrated: true });
+            onRehydrateStorage: () => (_state, error) => {
+                writable = !error;
+                useAssetStore.setState({ hydrated: true, storageError: Boolean(error) });
             },
         },
     ),

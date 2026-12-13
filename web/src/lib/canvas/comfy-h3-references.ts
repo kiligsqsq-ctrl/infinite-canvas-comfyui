@@ -8,10 +8,10 @@ type ReferenceSlot = {
     bridges: string[];
 };
 
-const conditioningPattern = /^MiniMaxH3(?:Audio|Video)?Conditioning/i;
+const conditioningPattern = /^MiniMaxH3(?:Audio|Video|Image)?Conditioning/i;
 const enhancerPattern = /^MiniMaxH3PromptEnhancer/i;
 const referencePorts: Record<ReferenceKind, RegExp> = {
-    image: /^(?:ref_images\.ref_image|reference_images\.reference_image)_(\d+)$/,
+    image: /^(?:ref_images\.ref_image|reference_images\.reference_image|images\.image)_(\d+)$/,
     video: /^(?:ref_videos\.ref_video|reference_videos\.reference_video)_(\d+)$/,
     audio: /^(?:ref_audios\.ref_audio|reference_audios\.reference_audio)_(\d+)$/,
 };
@@ -55,7 +55,9 @@ function normalizeH3AudioLinks(source: ComfyWorkflow) {
 
 export function isH3PromptEnhancedWorkflow(workflow: ComfyWorkflow) {
     const nodes = Object.values(workflow);
-    return nodes.some((node) => conditioningPattern.test(node.class_type || "")) && nodes.some((node) => enhancerPattern.test(node.class_type || ""));
+    return nodes.some((node) => conditioningPattern.test(node.class_type || "")) &&
+        nodes.some((node) => enhancerPattern.test(node.class_type || "") ||
+            (conditioningPattern.test(node.class_type || "") && Object.keys(node.inputs).some((name) => h3ReferenceKinds.some(kind => referencePorts[kind].test(name)))));
 }
 
 export function getH3PromptEnhancedReferences(source: ComfyWorkflow) {
@@ -80,7 +82,18 @@ export function getH3PromptEnhancedReferences(source: ComfyWorkflow) {
                 const originId = linkedNode(input, 0);
                 const origin = workflow[originId];
                 const bridge = kind === "video" && enhancerPattern.test(node.class_type || "") && origin?.class_type === "GH_AudioVideoMerger" ? origin : undefined;
-                const loaderId = bridge ? linkedNode(bridge.inputs["图像"], 0) : originId;
+                const preprocessing = new Set<string>();
+                let loaderId = bridge ? linkedNode(bridge.inputs["图像"], 0) : originId;
+                // Image edits may preprocess each reference. Follow only known single-image transforms.
+                while (kind === "image" && /^(ResizeImageMaskNode|ImageScale|ImageScaleBy|ImageResize\w*)$/i.test(workflow[loaderId]?.class_type || "")) {
+                    if (preprocessing.has(loaderId)) {
+                        error ||= `参考图片的预处理节点 ${loaderId} 存在循环连线`;
+                        break;
+                    }
+                    preprocessing.add(loaderId);
+                    const inputs = workflow[loaderId].inputs;
+                    loaderId = linkedNode(inputs.image ?? inputs.input, 0);
+                }
                 if (bridge && (!loaderId || linkedNode(bridge.inputs["音频"], 2) !== loaderId)) {
                     error ||= `节点 ${originId} 合并的画面与音轨必须来自同一个视频加载节点`;
                     continue;
@@ -97,6 +110,7 @@ export function getH3PromptEnhancedReferences(source: ComfyWorkflow) {
                 indexes.push(index);
                 const slot = byIndex.get(index) || { loaders: [], inputs: [], bridges: [] };
                 if (!slot.loaders.some((binding) => binding.nodeId === loaderId)) slot.loaders.push({ nodeId: loaderId, inputName: kind });
+                for (const id of preprocessing) if (!slot.bridges.includes(id)) slot.bridges.push(id);
                 if (bridge) {
                     if (!slot.bridges.includes(originId)) slot.bridges.push(originId);
                     mergedVideos.push({ index, loaderId, nodeId });
