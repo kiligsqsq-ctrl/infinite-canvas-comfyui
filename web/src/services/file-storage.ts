@@ -18,7 +18,15 @@ export async function readMediaStorageUsage() {
 }
 
 export async function uploadMediaFile(input: string | Blob, prefix = "file"): Promise<UploadedFile> {
-    const blob = typeof input === "string" ? await (await fetch(input)).blob() : input;
+    let blob: Blob;
+    if (typeof input === "string") {
+        const response = await fetch(input);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        blob = await response.blob();
+    } else blob = input;
+    if (!blob.size || (prefix === "video" && /^(text\/|application\/(?:.*\+)?(?:json|xml|xhtml))/i.test(blob.type))) {
+        throw new Error("下载的媒体文件为空或格式不正确");
+    }
     const storageKey = `${prefix}:${nanoid()}`;
     await store.setItem(storageKey, blob);
     const url = URL.createObjectURL(blob);

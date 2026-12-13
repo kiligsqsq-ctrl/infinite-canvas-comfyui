@@ -16,7 +16,7 @@ export function CanvasGenerationTaskCenter({
     projectId: string;
     onCancel: (runningNodeId: string) => void;
     onFocus: (nodeId: string) => void;
-    onRetry?: (originNodeId: string) => void;
+    onRetry?: (originNodeId: string, taskId: string) => void;
 }) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
@@ -58,7 +58,7 @@ export function CanvasGenerationTaskCenter({
                                         ) : (
                                             <>
                                                 {task.status === "failed" && onRetry ? (
-                                                    <Tooltip title={t("canvas.taskCenter.retry")}><Button type="text" size="small" icon={<RefreshCw className="size-4" />} onClick={() => onRetry(task.resultNodeId || task.originNodeId)} /></Tooltip>
+                                                    <Tooltip title={t("canvas.taskCenter.retry")}><Button type="text" size="small" icon={<RefreshCw className="size-4" />} onClick={() => onRetry(task.resultNodeId || task.originNodeId, task.id)} /></Tooltip>
                                                 ) : null}
                                                 <Tooltip title={t("common.delete")}><Button type="text" size="small" icon={<Trash2 className="size-4" />} onClick={() => removeTask(task.id)} /></Tooltip>
                                             </>

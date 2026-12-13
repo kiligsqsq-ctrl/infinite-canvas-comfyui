@@ -67,7 +67,7 @@ export function CanvasTopBar({
     projectId: string;
     onCancelTask: (runningNodeId: string) => void;
     onFocusTask: (nodeId: string) => void;
-    onRetryTask?: (originNodeId: string) => void;
+    onRetryTask?: (originNodeId: string, taskId: string) => void;
     missingMediaCount: number;
     onOpenMissingMedia: () => void;
     onCheckCanvas?: () => void;

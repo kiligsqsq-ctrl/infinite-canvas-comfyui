@@ -40,18 +40,27 @@ export async function shouldIncludeAllVideoReferences(config: AiConfig) {
 export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string, includeAllConnected = false, inputs = buildNodeGenerationInputs(nodeId, nodes, connections)): NodeGenerationContext {
     const sourceNode = nodes.find((node) => node.id === nodeId);
     if (includeAllConnected || hasStableVideoReferences(sourceNode)) {
-        const missing = getGenerationResourceNodes(nodeId, nodes, connections, true).find((node) => node.metadata?.missingMedia);
+        const missing = getGenerationResourceNodes(nodeId, nodes, connections, true).find((node) =>
+            node.metadata?.missingMedia || (node.type !== CanvasNodeType.Text && !node.metadata?.content));
         if (missing) throw new Error(i18n.t("canvas.referenceResourceMissing", { title: missing.title || missing.id }));
     }
     if (!includeAllConnected && sourceNode?.type === CanvasNodeType.Config && Boolean(sourceNode.metadata?.composerContent?.trim())) {
         return buildComposerGenerationContext(inputs, prompt);
     }
-    if (includeAllConnected || hasStableVideoReferences(sourceNode)) {
+    const upstreamText = inputs.map((input) => input.text).filter(Boolean).join("\n\n");
+    if (upstreamText) prompt = `${prompt}\n\n${upstreamText}`;
+    if (includeAllConnected || hasStableVideoReferences(sourceNode) || prompt.includes("@[node:")) {
+        if (prompt.includes("@【")) throw new Error(i18n.t("canvas.disconnectedReference"));
         if (includeAllConnected && /(?:图片|视频|音频|\b(?:image|video|audio))\s*\d+(?!\d|\.\d|\s*(?:秒|分钟|帧|s\b|secs?\b|seconds?\b|mins?\b|minutes?\b|frames?\b))/i.test(prompt.replace(/@\[node:[^\]]+\]/g, ""))) {
             throw new Error(i18n.t("canvas.legacyReferenceLabel"));
         }
         const counts = { image: 0, video: 0, audio: 0, text: 0 };
         const labels = new Map(inputs.map((input) => [input.nodeId, generationLabel(input.type, counts[input.type]++)]));
+        if (includeAllConnected) {
+            for (const match of prompt.matchAll(/<Picture\s+(\d+)>/gi)) {
+                if (Number(match[1]) < 1 || Number(match[1]) > counts.image) throw new Error(i18n.t("canvas.disconnectedReference"));
+            }
+        }
         prompt = prompt.replace(/@\[node:([^\]]+)\]/g, (_mention, id: string) => {
             const label = labels.get(id);
             if (!label) throw new Error(i18n.t("canvas.disconnectedReference"));
@@ -59,16 +68,12 @@ export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData
         });
     }
 
-    const upstreamText = inputs
-        .map((input) => input.text)
-        .filter(Boolean)
-        .join("\n\n");
     const referenceImages = inputs.map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));
     const referenceVideos = inputs.map((input) => input.video).filter((video): video is ReferenceVideo => Boolean(video));
     const referenceAudios = inputs.map((input) => input.audio).filter((audio): audio is ReferenceAudio => Boolean(audio));
 
     return {
-        prompt: upstreamText ? `${prompt}\n\n${upstreamText}` : prompt,
+        prompt,
         referenceImages,
         referenceVideos,
         referenceAudios,
@@ -106,21 +111,27 @@ function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: s
         hasToken = true;
         nextPrompt += prompt.slice(lastIndex, match.index);
         const input = inputByNodeId.get(match[1]);
-        if (input) {
-            let label = labelByNodeId.get(input.nodeId);
-            if (!label) {
-                label = generationLabel(input.type, counts[input.type]++);
-                labelByNodeId.set(input.nodeId, label);
-                if (input.type === "text") textBlocks.push(`【${label}】\n${input.text || ""}`);
-                else selectedInputs.push(input);
-            }
-            nextPrompt += input.type === "text" ? `【${label}】` : label;
+        if (!input) throw new Error(i18n.t("canvas.disconnectedReference"));
+        let label = labelByNodeId.get(input.nodeId);
+        if (!label) {
+            label = generationLabel(input.type, counts[input.type]++);
+            labelByNodeId.set(input.nodeId, label);
+            if (input.type === "text") textBlocks.push(`【${label}】\n${input.text || ""}`);
+            else selectedInputs.push(input);
         }
+        nextPrompt += input.type === "text" ? `【${label}】` : label;
         lastIndex = match.index + match[0].length;
     }
 
     nextPrompt += prompt.slice(lastIndex);
-    if (textBlocks.length) nextPrompt = `${nextPrompt.trim()}\n\n${textBlocks.join("\n\n")}`;
+    if (textBlocks.length) {
+        const resolved = textBlocks.join("\n\n").replace(/@\[node:([^\]]+)\]/g, (_, id) => {
+            const label = labelByNodeId.get(id);
+            if (!label) throw new Error(i18n.t("canvas.disconnectedReference"));
+            return label;
+        });
+        nextPrompt = `${nextPrompt.trim()}\n\n${resolved}`;
+    }
     const referenceImages = selectedInputs.map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));
     const referenceVideos = selectedInputs.map((input) => input.video).filter((video): video is ReferenceVideo => Boolean(video));
     const referenceAudios = selectedInputs.map((input) => input.audio).filter((audio): audio is ReferenceAudio => Boolean(audio));

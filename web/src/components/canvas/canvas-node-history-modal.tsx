@@ -2,15 +2,26 @@ import { Modal } from "antd";
 import { useTranslation } from "react-i18next";
 
 import type { CanvasNodeData, CanvasNodeHistoryItem } from "@/types/canvas";
+import { useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
+import { useParams } from "react-router-dom";
 
 export function CanvasNodeHistoryModal({ node, onRestore, onClose }: { node: CanvasNodeData | null; onRestore: (item: CanvasNodeHistoryItem) => void; onClose: () => void }) {
     const { t } = useTranslation();
     const items = node?.metadata?.history || [];
+    const { id = "" } = useParams();
+    const transfer = useVideoDeliveries((state) => node && state[videoDeliveryKey(id, node.id)]);
     return (
         <Modal title={t("canvas.history.title")} open={Boolean(node)} onCancel={onClose} footer={null} width={720} destroyOnHidden>
             {items.length ? (
                 <div className="grid grid-cols-3 gap-3 pt-1">
-                    {items.map((item, index) => (
+                    {items.slice().reverse().map((item, index) => node?.type === "video" ? (
+                        <div key={item.storageKey || index} className="overflow-hidden rounded-lg border">
+                            {item.content ? <video src={item.content} controls playsInline preload="metadata" className="aspect-video w-full object-contain" /> : <span>{t("canvas.history.noPreview")}</span>}
+                            <p className="px-2 pt-2 text-xs">{new Date(item.createdAt).toLocaleString()}</p>
+                            <button className="p-2 text-sm underline disabled:opacity-50" type="button" disabled={!item.content || node.metadata?.status === "loading" || transfer?.status === "saving"}
+                                onClick={() => { onRestore(item); onClose(); }}>{t("canvas.restoreVideo")}</button>
+                        </div>
+                    ) : (
                         <button
                             key={`${item.createdAt}-${index}`}
                             type="button"

@@ -5,7 +5,7 @@ import i18n from "@/i18n";
 import { dataUrlToFile } from "@/lib/image-utils";
 import { getMediaBlob, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { getImageBlob, imageToDataUrl } from "@/services/image-storage";
-import { boolConfig, buildSeedancePromptText, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedanceVideoReferenceError, SEEDANCE_REFERENCE_LIMITS } from "@/lib/seedance-video";
+import { boolConfig, buildSeedancePromptText, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedanceVideoReferenceError, SEEDANCE_REFERENCE_LIMITS } from "@/lib/seedance-video";
 import { buildApiUrl, channelRequiresApiKey, modelOptionName, resolveModelRequestConfig, resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
 import { runComfyWorkflow, type ComfyMediaReference, type ComfyVideoOutput } from "./comfy-workflow";
 import { bearerAuthHeaders } from "./auth-headers";
@@ -69,14 +69,43 @@ export async function requestVideoGeneration(config: AiConfig, prompt: string, r
     throw new Error(apiText("videoTimeout", { provider: "" }));
 }
 
+export function videoRequestSettings(config: AiConfig) {
+    const selected = config.model || config.videoModel;
+    const request = resolveModelRequestConfig(config, selected);
+    const comfy = Boolean(resolveModelWorkflowId(config, selected)) || request.serviceType === "comfyui";
+    const seedance = !comfy && request.apiFormat === "ark";
+    const mp = comfy || /minimax[\s_-]*h3/i.test(request.model);
+    const seconds = Number(config.videoSeconds);
+    const valid = Number.isSafeInteger(seconds) && (seedance ? seconds === -1 || (seconds >= 4 && seconds <= 15) : seconds >= 1 && (mp || seconds <= 20));
+    const resolution = seedance ? normalizeSeedanceResolution(config.vquality) : normalizeVideoResolution(config.vquality, request.model, config.size, comfy);
+    return { comfy, seedance, mp, seconds, valid, resolution };
+}
+
+export function videoInputWarnings(config: AiConfig, counts: { image: number; video: number; audio: number }) {
+    const { comfy, seedance, mp, valid } = videoRequestSettings(config);
+    const warnings: string[] = [];
+    if (!valid) warnings.push(i18n.t("canvas.videoSecondsInvalid", { range: seedance ? "4–15 / -1" : mp ? "≥ 1" : "1–20" }));
+    if (comfy) return warnings;
+    const limits = seedance ? SEEDANCE_REFERENCE_LIMITS : { images: 7, videos: 0, audios: 0 };
+    for (const kind of ["image", "video", "audio"] as const) {
+        const limit = limits[`${kind}s` as const];
+        if (counts[kind] > limit) warnings.push(i18n.t("canvas.generationPreview.referenceOverflow", {
+            kind: i18n.t(`canvas.generationPreview.${kind}Kind`), used: counts[kind], limit,
+        }));
+    }
+    return warnings;
+}
+
 export async function createVideoGenerationTask(config: AiConfig, prompt: string, references: ReferenceImage[] = [], videoReferences: ReferenceVideo[] = [], audioReferences: ReferenceAudio[] = [], options?: RequestOptions): Promise<VideoGenerationTask> {
+    const [warning] = videoInputWarnings(config, { image: references.length, video: videoReferences.length, audio: audioReferences.length });
+    if (warning) throw new Error(warning);
     const selectedModel = (config.model || config.videoModel).trim();
     const requestConfig = resolveModelRequestConfig(config, selectedModel);
     const workflowId = resolveModelWorkflowId(config, selectedModel);
     if (workflowId) return createComfyVideoTask(requestConfig, selectedModel, workflowId, prompt, references, videoReferences, audioReferences, options);
     if (requestConfig.serviceType === "comfyui") throw new Error("请先在配置中为这个模型上传并保存 ComfyUI API 工作流");
     assertVideoConfig(requestConfig, requestConfig.model);
-    if (isSeedanceVideoConfig(requestConfig)) {
+    if (requestConfig.apiFormat === "ark") {
         return createSeedanceTask(requestConfig, selectedModel, prompt, references, videoReferences, audioReferences, options);
     }
     if (videoReferences.length || audioReferences.length) {
@@ -131,7 +160,7 @@ async function createComfyVideoTask(config: AiConfig, model: string, workflowId:
             params: {
                 seconds: Math.max(1, Math.floor(Number(config.videoSeconds) || 5)),
                 size: normalizeVideoSize(config.size),
-                resolution: normalizeVideoResolution(config.vquality, model, config.size, config.serviceType === "comfyui"),
+                resolution: normalizeVideoResolution(config.vquality, model, config.size, true),
                 ratio: config.size,
                 generateAudio: boolConfig(config.videoGenerateAudio, true),
                 watermark: boolConfig(config.videoWatermark, false),
@@ -167,15 +196,15 @@ async function toComfyMediaReference(reference: ReferenceVideo | ReferenceAudio)
 }
 
 export async function storeGeneratedVideo(result: VideoGenerationResult): Promise<UploadedFile> {
-    if (result.blob) return uploadMediaFile(result.blob, "video");
-    if (result.url) {
-        try {
-            return await uploadMediaFile(result.url, "video");
-        } catch {
-            return { url: result.url, storageKey: "", bytes: 0, mimeType: result.mimeType || "video/mp4" };
-        }
+    let blob = result.blob;
+    if (!blob && result.url) {
+        const response = await fetch(result.url);
+        if (!response.ok) throw new Error(apiText("videoDownloadFailed"));
+        blob = await response.blob();
     }
-    throw new Error(apiText("noPlayableVideo"));
+    if (!blob) throw new Error(apiText("noPlayableVideo"));
+    await assertVideoBlob(blob);
+    return uploadMediaFile(blob, "video");
 }
 
 async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: string, references: ReferenceImage[], options?: RequestOptions): Promise<VideoGenerationTask> {
@@ -184,9 +213,9 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
     body.append("prompt", prompt);
     body.append("seconds", normalizeVideoSeconds(config.videoSeconds, model));
     if (normalizeVideoSize(config.size)) body.append("size", normalizeVideoSize(config.size)!);
-    body.append("resolution_name", normalizeVideoResolution(config.vquality, model));
+    body.append("resolution_name", normalizeVideoResolution(config.vquality, model, config.size));
     body.append("preset", "normal");
-    const files = await Promise.all(references.slice(0, 7).map(async (image) => dataUrlToFile({ ...image, dataUrl: await imageToDataUrl(image) })));
+    const files = await Promise.all(references.map(async (image) => dataUrlToFile({ ...image, dataUrl: await imageToDataUrl(image) })));
     files.forEach((file) => body.append("input_reference[]", file));
     try {
         const created = unwrapVideoResponse((await axios.post<ApiVideoResponse>(aiApiUrl(config, "/videos"), body, { headers: aiHeaders(config), signal: options?.signal })).data);
@@ -284,13 +313,13 @@ async function buildSeedanceContent(config: AiConfig, prompt: string, references
     const content: Array<Record<string, unknown>> = [];
     const text = buildSeedancePromptText(prompt, references, videoReferences, audioReferences);
     if (text) content.push({ type: "text", text });
-    for (const image of references.slice(0, SEEDANCE_REFERENCE_LIMITS.images)) {
+    for (const image of references) {
         content.push({ type: "image_url", image_url: { url: await resolveSeedanceImageUrl(config, image) }, role: "reference_image" });
     }
-    for (const video of videoReferences.slice(0, SEEDANCE_REFERENCE_LIMITS.videos)) {
+    for (const video of videoReferences) {
         content.push({ type: "video_url", video_url: { url: await resolveSeedanceVideoUrl(video) }, role: "reference_video" });
     }
-    for (const audio of audioReferences.slice(0, SEEDANCE_REFERENCE_LIMITS.audios)) {
+    for (const audio of audioReferences) {
         content.push({ type: "audio_url", audio_url: { url: await resolveSeedanceAudioUrl(audio) }, role: "reference_audio" });
     }
     return content;
@@ -447,15 +476,20 @@ function statusMessage(status: number | undefined, fallback: string) {
 }
 
 async function assertVideoBlob(blob: Blob) {
-    if (!blob.type.includes("json")) return;
+    const prefix = (await blob.slice(0, 96).text()).trimStart();
+    if (!blob.size || /^(text\/|image\/|audio\/|application\/(?:xml|xhtml))/i.test(blob.type) || prefix.startsWith("<")) {
+        throw new Error(apiText("videoDownloadFailed"));
+    }
+    if (!blob.type.includes("json") && !/^[\[{]/.test(prefix)) return;
     let payload: { code?: number; msg?: string; error?: { message?: string } };
     try {
         payload = JSON.parse(await blob.text()) as { code?: number; msg?: string; error?: { message?: string } };
     } catch {
-        return;
+        throw new Error(apiText("videoDownloadFailed"));
     }
     if (typeof payload.code === "number" && payload.code !== 0) throw new Error(readApiErrorMessage(payload) || apiText("videoDownloadFailed"));
     if (payload.error?.message) throw new Error(readApiErrorMessage(payload.error.message) || payload.error.message);
+    throw new Error(apiText("videoDownloadFailed"));
 }
 
 function isPublicMediaUrl(value: string) {

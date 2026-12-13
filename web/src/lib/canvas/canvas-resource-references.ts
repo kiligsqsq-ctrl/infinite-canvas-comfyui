@@ -51,6 +51,12 @@ export type CanvasResourceReference = {
 };
 
 export function buildNodeMentionReferences(node: CanvasNodeData, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
+    if (node.type === CanvasNodeType.Text) {
+        const byId = indexNodes(nodes);
+        const targets = indexEdges(connections).outgoing.get(node.id) ?? [];
+        const video = targets.find(({ edge }) => hasStableVideoReferences(byId.get(edge.toNodeId)));
+        if (video) return labelResourceNodes(getGenerationResourceNodes(video.edge.toNodeId, nodes, connections).filter((item) => item.id !== node.id), true);
+    }
     if (hasStableVideoReferences(node)) return labelResourceNodes(getGenerationResourceNodes(node.id, nodes, connections), true);
     return labelResourceNodes(getMentionResourceNodes(node.id, nodes, connections), true);
 }
@@ -100,15 +106,17 @@ export function getGenerationResourceNodes(nodeId: string, nodes: CanvasNodeData
     const byId = indexNodes(nodes);
     const stable = hasStableVideoReferences(byId.get(nodeId));
     if (!stable && !includeUnavailable) return mergeResourceNodes(getConnectedConfigResourceNodes(nodeId, nodes, connections), getContextResourceNodes(nodeId, nodes, connections));
-    const configId = configTargetId(nodeId, nodes, connections);
     const incoming = indexEdges(connections).incoming;
     const direct = incoming.get(nodeId) ?? [];
-    const relevant = configId && configId !== nodeId ? [...direct, ...(incoming.get(configId) ?? [])].sort((a, b) => a.order - b.order) : direct;
+    const inherited = direct.flatMap(({ edge }) =>
+        byId.get(edge.fromNodeId)?.type === CanvasNodeType.Config ? incoming.get(edge.fromNodeId) ?? [] : []);
+    const relevant = inherited.length ? [...direct, ...inherited].sort((a, b) => a.order - b.order) : direct;
     const seen = new Set<string>();
     return relevant.flatMap(({ edge: { fromNodeId } }) => {
         if (fromNodeId === nodeId || seen.has(fromNodeId)) return [];
         const node = byId.get(fromNodeId);
-        const missingMedia = node?.metadata?.missingMedia && (node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio);
+        const missingMedia = node && (!node.metadata?.content || node.metadata.missingMedia) &&
+            (node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio);
         if (!node || (!(includeUnavailable && missingMedia) && (!isResourceNode(node) || (node.type !== CanvasNodeType.Text && !node.metadata?.content)))) return [];
         seen.add(fromNodeId);
         return [node];

@@ -42,9 +42,14 @@ export type CanvasNodeImage = {
 };
 
 export type CanvasNodeHistoryItem = {
+    videoSource?: CanvasNodeMetadata["videoRetry"];
     content: string;
     storageKey?: string;
     mimeType?: string;
+    naturalWidth?: number;
+    naturalHeight?: number;
+    bytes?: number;
+    durationMs?: number;
     createdAt: string;
 };
 
@@ -73,7 +78,10 @@ export type CanvasNodeMetadata = {
     audioInstructions?: string;
     references?: string[];
     comfyVideoJob?: { promptId: string; origin: string };
+    videoSource?: CanvasNodeMetadata["videoRetry"];
     videoRetry?: {
+        taskId?: string;
+        editorPrompt?: string;
         deliveryId?: string;
         prompt: string;
         workflowId?: string;

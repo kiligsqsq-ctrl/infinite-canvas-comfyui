@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { videoMetadata } from "@/lib/canvas/canvas-node-factory";
+import { replaceVideoContent } from "@/lib/canvas/video-node-result";
 import type { ComfyVideoOutput } from "@/services/api/comfy-workflow";
 import { uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import type { CanvasConnection, CanvasNodeData } from "@/types/canvas";
@@ -15,6 +16,15 @@ type EdgeUpdater = (update: (edges: CanvasConnection[]) => CanvasConnection[]) =
 const edgeWriters = new Map<string, EdgeUpdater>();
 export const useVideoDeliveries = create<Record<string, Transfer>>(() => ({}));
 export const videoDeliveryKey = (projectId: string, nodeId: string) => JSON.stringify([projectId, nodeId]);
+
+export function clearFailedVideoDelivery(projectId: string, nodeId: string) {
+    const key = videoDeliveryKey(projectId, nodeId);
+    const state = useVideoDeliveries.getState();
+    if (state[key]?.status !== "failed") return;
+    const next = { ...state };
+    delete next[key];
+    useVideoDeliveries.setState(next, true);
+}
 
 export function registerVideoDeliveryWriter(projectId: string, writer: NodeUpdater, edgeWriter: EdgeUpdater) {
     writers.set(projectId, writer);
@@ -50,32 +60,47 @@ export function deliverVideoNodes(projectId: string, update: Parameters<NodeUpda
     }
 }
 
-export function createVideoDelivery(projectId: string, nodeId: string, finish: (video: UploadedFile) => void) {
+export function createVideoDelivery(projectId: string, nodeId: string, finish: (video: UploadedFile) => void, taskId?: string) {
     const key = videoDeliveryKey(projectId, nodeId);
     let output: ComfyVideoOutput | undefined;
+    let closed = false;
     const set = (transfer?: Transfer) => useVideoDeliveries.setState((state) => {
         const next = { ...state };
         if (transfer) next[key] = transfer;
         else delete next[key];
         return next;
     }, true);
-    const succeed = (video: UploadedFile) => { finish(video); set(); };
+    if (useVideoDeliveries.getState()[key]?.status === "failed") set();
+    const cancel = () => {
+        if (closed) return;
+        closed = true;
+        set();
+    };
+    const succeed = (video: UploadedFile) => {
+        if (closed) return;
+        finish(video);
+        if (taskId && useGenerationTaskStore.getState().tasks.some((task) => task.id === taskId && task.status === "failed")) {
+            useGenerationTaskStore.getState().setTaskStatus(taskId, "completed");
+        }
+        cancel();
+    };
     const fail = () => {
-        if (!output) return;
+        if (closed || !output) return;
         set({ playbackUrl: output.playbackUrl, status: "failed", retry: () => {
             if (!output || useVideoDeliveries.getState()[key]?.status !== "failed") return;
             set({ playbackUrl: output.playbackUrl, status: "saving" });
             void output.download().then((blob) => uploadMediaFile(blob, "video")).then(succeed, fail);
         } });
     };
-    return { succeed, fail, onVideoOutput: (value: ComfyVideoOutput) => {
+    return { succeed, fail, cancel, onVideoOutput: (value: ComfyVideoOutput) => {
+        if (closed) return;
         output = value;
         set({ playbackUrl: value.playbackUrl, status: "saving" });
     } };
 }
 
 export function applyDeliveredVideo(node: CanvasNodeData, video: UploadedFile): CanvasNodeData {
-    return { ...node, metadata: { ...node.metadata, ...videoMetadata(video), missingMedia: false, errorDetails: undefined } };
+    return replaceVideoContent(node, videoMetadata(video));
 }
 
 export async function recoverTaskVideo(projectId: string, node: CanvasNodeData, config: AiConfig) {
@@ -94,6 +119,8 @@ export async function recoverTaskVideo(projectId: string, node: CanvasNodeData, 
     });
     try {
         const output = await recoverComfyVideo(resolveModelRequestConfig(config, retry.options.model), retry.workflowId, job);
+        const current = useCanvasStore.getState().openProject(projectId)?.nodes.find((item) => item.id === node.id);
+        if (current?.metadata?.comfyVideoJob?.promptId !== job.promptId || current.metadata.videoRetry?.deliveryId !== retry.deliveryId) return;
         delivery.onVideoOutput(output);
         delivery.succeed(await uploadMediaFile(await output.download(), "video"));
     } catch (error) { delivery.fail(); throw error; }

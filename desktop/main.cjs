@@ -241,10 +241,15 @@ async function proxyLocalRequest(request, requestUrl) {
 }
 
 function configurePermissions() {
-    session.defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
+    session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+        if (permission === "fullscreen") return webContents === mainWindow?.webContents && details.isMainFrame && isAppUrl(requestingOrigin);
         return typeof requestingOrigin === "string" && requestingOrigin.startsWith(`${APP_ORIGIN}/`) && APP_PERMISSIONS.has(permission);
     });
-    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+        if (permission === "fullscreen") {
+            callback(webContents === mainWindow?.webContents && details.isMainFrame && isAppUrl(details.requestingUrl) && isAppUrl(webContents.getURL()));
+            return;
+        }
         callback(isAppUrl(webContents.getURL()) && APP_PERMISSIONS.has(permission));
     });
 }
@@ -377,15 +382,29 @@ function attachSmokeTest(window) {
             try {
                 const result = await window.webContents.executeJavaScript(`(async () => {
                     const api = window.infiniteCanvasDesktop;
+                    const video = document.body.appendChild(document.createElement("video"));
+                    let fullscreen;
+                    try {
+                        await video.requestFullscreen();
+                        fullscreen = document.fullscreenElement === video;
+                        await document.exitFullscreen();
+                        fullscreen = fullscreen && !document.fullscreenElement;
+                    } catch (error) {
+                        fullscreen = error.message;
+                    } finally {
+                        video.remove();
+                    }
                     return {
+                        fullscreen,
                         href: window.location.href,
                         title: document.title,
                         hasDesktopApi: Boolean(api?.isDesktop),
                         hasApp: Boolean(document.getElementById("root")?.childElementCount),
                         proxyIsolated: new URL("${LOCAL_PROXY_ORIGIN}/").origin !== window.location.origin,
                     };
-                })()`);
+                })()`, true);
                 const ok = result.href === `${APP_ORIGIN}/`
+                    && result.fullscreen === true
                     && result.hasDesktopApi
                     && result.hasApp
                     && result.proxyIsolated;

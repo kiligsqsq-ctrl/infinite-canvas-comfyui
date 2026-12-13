@@ -13,6 +13,7 @@ import type { CanvasNodeContext, CanvasPluginHost } from "@/types/canvas-plugin"
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { useTranslation } from "react-i18next";
 import { useParams } from "react-router-dom";
+import { useGenerationTaskStore } from "@/stores/use-generation-task-store";
 import { recoverTaskVideo, deliverVideoNodes, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
 import { useEffectiveConfig } from "@/stores/use-config-store";
 import { resolveMediaUrl, uploadMediaFile } from "@/services/file-storage";
@@ -473,6 +474,7 @@ export const CanvasNode = React.memo(function CanvasNode({
 function NodeContent(props: NodeContentRendererProps) {
     if (props.node.type === CanvasNodeType.Config && props.renderNodeContent) return props.renderNodeContent(props.node);
     if (props.isBatchRoot) return <ImageNodeContent {...props} />;
+    if (props.node.type === CanvasNodeType.Video) return <VideoNodeContent key={props.node.metadata?.videoRetry?.deliveryId ?? props.node.metadata?.storageKey} {...props} />;
     if (props.node.metadata?.status === "loading") return <LoadingContent theme={props.theme} />;
     if (props.node.metadata?.status === "error") return <ErrorContent node={props.node} theme={props.theme} onRetry={props.onRetry} />;
 
@@ -567,6 +569,10 @@ function MissingPluginContent({ theme, type }: Pick<NodeContentRendererProps, "t
 
 function TextContent({ node, theme, isEditingContent, textareaRef, mentionReferences, onContentChange, onStopEditing, onGenerateImage }: NodeContentRendererProps) {
     const { t } = useTranslation();
+    const displayText = (node.metadata?.content || "").replace(/@\[node:([^\]]+)\]/g, (token, id) => {
+        const ref = mentionReferences.find((item) => item.nodeId === id);
+        return ref ? `@【${ref.label}】` : token;
+    });
     const fontSize = node.metadata?.fontSize || 14;
     const textStyle = { fontSize: `${fontSize}px`, lineHeight: `${Math.round(fontSize * 1.65)}px`, color: theme.node.text, boxSizing: "border-box" } as React.CSSProperties;
 
@@ -593,10 +599,13 @@ function TextContent({ node, theme, isEditingContent, textareaRef, mentionRefere
                     ref={textareaRef}
                     className="thin-scrollbar block h-full w-full resize-none overflow-y-auto whitespace-pre-wrap break-words border-none bg-transparent pl-4 pr-14 pt-0 pb-4 m-0 font-mono outline-none select-text appearance-none"
                     style={textStyle}
-                    value={node.metadata?.content || ""}
+                    value={displayText}
                     references={mentionReferences}
                     highlightLabels={false}
-                    onChange={(value) => onContentChange(node.id, value)}
+                    onChange={(value) => onContentChange(node.id, value.replace(/@【([^】]+)】/g, (token, label) => {
+                        const ref = mentionReferences.find((item) => item.label === label);
+                        return ref ? `@[node:${ref.nodeId}]` : token;
+                    }))}
                     onBlur={onStopEditing}
                     onKeyDown={(event) => {
                         if (event.key === "Escape") onStopEditing();
@@ -611,7 +620,7 @@ function TextContent({ node, theme, isEditingContent, textareaRef, mentionRefere
                     style={textStyle}
                     onWheel={(event) => event.stopPropagation()}
                 >
-                    {node.metadata?.content ? isMarkdownText(node.metadata.content) ? <MarkdownText content={node.metadata.content} /> : node.metadata.content : <span style={{ color: theme.node.placeholder }}>{t("canvas.node.editText")}</span>}
+                    {displayText ? isMarkdownText(displayText) ? <MarkdownText content={displayText} /> : displayText : <span style={{ color: theme.node.placeholder }}>{t("canvas.node.editText")}</span>}
                 </div>
             )}
         </div>
@@ -647,12 +656,12 @@ function EmptyImageContent({ theme }: NodeContentRendererProps) {
     );
 }
 
-function VideoNodeContent({ node, theme }: NodeContentRendererProps) {
+function VideoNodeContent({ node, theme, onRetry }: NodeContentRendererProps) {
     const { t } = useTranslation();
     const { id = "" } = useParams<{ id: string }>();
     const config = useEffectiveConfig();
     const transfer = useVideoDeliveries((state) => state[videoDeliveryKey(id, node.id)]);
-    const [playingUrl, setPlayingUrl] = useState<string>();
+    const [playing, setPlaying] = useState<{ url: string; deliveryId: string }>();
     const [readyUrl, setReadyUrl] = useState<string>();
     const [recovering, setRecovering] = useState(false);
     const [recoveryError, setRecoveryError] = useState("");
@@ -660,6 +669,8 @@ function VideoNodeContent({ node, theme }: NodeContentRendererProps) {
     const [extracting, setExtracting] = useState(false);
     const [frameError, setFrameError] = useState(false);
     const job = node.metadata?.comfyVideoJob;
+    const unconfirmed = useGenerationTaskStore((state) => Boolean(job && state.tasks.some((task) =>
+        task.projectId === id && task.resultNodeId === node.id && task.backendId === job.promptId && task.status === "unconfirmed")));
     const workflowId = node.metadata?.videoRetry?.workflowId;
     const model = node.metadata?.videoRetry?.options.model;
     const recover = async () => {
@@ -674,7 +685,9 @@ function VideoNodeContent({ node, theme }: NodeContentRendererProps) {
             setRecovering(false);
         }
     };
-    const source = playingUrl || transfer?.playbackUrl || node.metadata?.content;
+    const source = transfer?.playbackUrl || (playing && node.metadata?.videoSource?.deliveryId === playing.deliveryId ? playing.url : node.metadata?.content);
+    const loading = node.metadata?.status === "loading";
+    const failed = node.metadata?.status === "error" || unconfirmed;
     const [seconds, setSeconds] = useState("0");
     const capture = async (target: "start" | "current" | "end" | "time" | "audio") => {
         if (!node.metadata?.storageKey || extracting) return;
@@ -717,13 +730,29 @@ function VideoNodeContent({ node, theme }: NodeContentRendererProps) {
         <div className="relative h-full w-full" data-canvas-no-zoom>
             {source ? <video ref={videoRef} src={source} controls playsInline preload={transfer ? "auto" : "metadata"} className="h-full w-full rounded-[18px] bg-black object-contain"
                 onLoadedData={() => setReadyUrl(source)}
-                onPlay={() => setPlayingUrl(source)}
-                onPause={() => setPlayingUrl(undefined)}
-                onEnded={() => setPlayingUrl(undefined)} /> : null}
+                onPlay={() => {
+                    const deliveryId = node.metadata?.videoRetry?.deliveryId;
+                    if (transfer?.playbackUrl && deliveryId) setPlaying({ url: transfer.playbackUrl, deliveryId });
+                }}
+                onMouseDown={(event) => {
+                    // Native controls live in Chromium's shadow DOM; dragging the scrubber must not move the node.
+                    const bounds = event.currentTarget.getBoundingClientRect();
+                    if (event.button === 0 && (document.fullscreenElement || bounds.bottom - event.clientY < 58 * bounds.height / event.currentTarget.offsetHeight)) event.stopPropagation();
+                }}
+                onKeyDown={(event) => event.stopPropagation()}
+                onDoubleClick={(event) => event.stopPropagation()}
+                onPause={() => setPlaying(undefined)}
+                onEnded={() => setPlaying(undefined)} /> : null}
             {transfer ? (
                 <div className="absolute left-2 top-2 rounded bg-black/75 px-2 py-1 text-xs text-white" role="status">
                     {transfer.status === "failed" ? t("canvas.videoSaveFailed") : readyUrl && readyUrl === source ? t("canvas.videoPlayableSaving") : t("canvas.videoOutputSaving")}
                     {transfer.retry ? <button type="button" className="ml-2 underline" onClick={(event) => { event.stopPropagation(); transfer.retry?.(); }}>{t("canvas.retrySave")}</button> : null}
+                </div>
+            ) : loading || failed ? (
+                <div className="absolute left-2 top-2 max-w-[70%] rounded bg-black/75 px-2 py-1 text-xs text-white" role="status" title={node.metadata?.errorDetails} onMouseDown={(event) => event.stopPropagation()}>
+                    {t(loading ? "canvas.videoReplacing" : "canvas.videoPrevious")}
+                    {failed && job && workflowId && model && <button type="button" className="ml-2 underline" disabled={recovering} onClick={() => void recover()}>{t("canvas.videoRecover")}</button>}
+                    {recoveryError && <p role="alert">{recoveryError}</p>}
                 </div>
             ) : null}
             {node.metadata?.storageKey && !transfer ? <details className="absolute right-2 top-2 rounded bg-black/75 p-1.5 text-xs text-white" onPointerDown={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()}>
@@ -742,11 +771,14 @@ function VideoNodeContent({ node, theme }: NodeContentRendererProps) {
             </details> : null}
         </div>
     );
+    if (loading) return <LoadingContent theme={theme} />;
     if (!node.metadata?.content)
         return (
             <div className="flex h-full w-full flex-col items-center justify-center gap-3" style={{ color: theme.node.placeholder }}>
-                <Video className="size-7 opacity-35" />
-                <span className="text-sm">{t("canvas.node.emptyVideo")}</span>
+                {failed ? <ErrorContent node={node} theme={theme} onRetry={onRetry} /> : <>
+                    <Video className="size-7 opacity-35" />
+                    <span className="text-sm">{t("canvas.node.emptyVideo")}</span>
+                </>}
                 {job && workflowId && model && node.metadata?.status !== "loading" ? (
                     <button type="button" className="text-xs underline" disabled={recovering} onClick={(event) => { event.stopPropagation(); void recover(); }}>{t("canvas.videoRecover")}</button>
                 ) : null}

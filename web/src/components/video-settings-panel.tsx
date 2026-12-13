@@ -8,7 +8,7 @@ import { analyzeWorkflowUpscale, type WorkflowUpscale } from "@/lib/canvas/comfy
 import { type CanvasTheme } from "@/lib/canvas-theme";
 import { boolConfig, isSeedanceVideoConfig } from "@/lib/seedance-video";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
-import { modelOptionName, resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
+import { modelOptionName, resolveModelRequestConfig, resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
 import { WorkflowVideoPresets } from "@/components/workflow-video-presets";
 import { videoPresetSize } from "@/lib/canvas/video-preset-size";
 
@@ -32,7 +32,7 @@ type VideoSettingsPanelProps = {
 export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = true, className = "w-[320px] space-y-4 rounded-2xl px-1 py-0.5" }: VideoSettingsPanelProps) {
     const { t } = useTranslation();
     const miniMaxH3 = isMiniMaxH3VideoConfig(config) || isComfyUiWorkflowVideoConfig(config);
-    const seedance = isSeedanceVideoConfig(config);
+    const seedance = !isComfyUiWorkflowVideoConfig(config) && isSeedanceVideoConfig(config);
     const seconds = config.videoSeconds || "5";
     const size = normalizeVideoSizeValue(config.size);
     const megapixels = normalizeMiniMaxResolutionValue(config.vquality);
@@ -83,6 +83,7 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
         setResolutionDraft(`${dimensions.width}x${dimensions.height}`);
     }, [dimensions.width, dimensions.height]);
     const commitResolutionDraft = () => {
+        if (!customResolution) return;
         const match = resolutionDraft.match(/^\s*(\d+)\s*[x×*]\s*(\d+)\s*$/i);
         if (!match) {
             setResolutionDraft(`${dimensions.width}x${dimensions.height}`);
@@ -108,6 +109,7 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
                                 onChange={(event) => {
                                     const value = event.target.value;
                                     onConfigChange("vquality", value);
+                                    if (value === "custom") onConfigChange("size", resolutionDraft);
                                     if (value !== "custom" && /^\d+x\d+$/i.test(size)) onConfigChange("size", ratioValue(size));
                                 }}
                             >
@@ -154,7 +156,7 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
                                     className="flex h-[72px] cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border bg-transparent px-1 text-sm transition hover:opacity-80"
                                     style={{ borderColor: size === value ? theme.node.text : theme.node.stroke, color: theme.node.text }}
                                     onMouseDown={(event) => event.stopPropagation()}
-                                    onClick={() => onConfigChange("size", value)}
+                                    onClick={() => onConfigChange("size", miniMaxH3 && customResolution ? `${optionDimensions.width}x${optionDimensions.height}` : value)}
                                 >
                                     <SizePreview width={optionDimensions.width} height={optionDimensions.height} color={theme.node.text} />
                                     <span>{value}</span>
@@ -196,11 +198,12 @@ export function isMiniMaxH3VideoConfig(config: Pick<AiConfig, "model" | "videoMo
 }
 
 // Any ComfyUI workflow video model uses the first-pass megapixel resolution input (H3 and future workflows).
-export function isComfyUiWorkflowVideoConfig(config: Pick<AiConfig, "serviceType">) {
-    return config.serviceType === "comfyui";
+export function isComfyUiWorkflowVideoConfig(config: AiConfig) {
+    const model = config.model || config.videoModel;
+    return Boolean(resolveModelWorkflowId(config, model)) || resolveModelRequestConfig(config, model).serviceType === "comfyui";
 }
 
-export function videoResolutionLabel(value: string, config?: Pick<AiConfig, "model" | "videoModel" | "serviceType">) {
+export function videoResolutionLabel(value: string, config?: AiConfig) {
     if (config && (isMiniMaxH3VideoConfig(config) || isComfyUiWorkflowVideoConfig(config))) {
         const normalized = normalizeMiniMaxResolutionValue(value);
         return normalized === "custom" ? i18n.t("settingsPanels.video.customResolution") : `${normalized} MP`;

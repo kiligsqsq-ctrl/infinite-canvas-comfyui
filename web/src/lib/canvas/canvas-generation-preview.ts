@@ -3,10 +3,12 @@ import type { CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-p
 import i18n from "@/i18n";
 import { buildImageReferencePromptText, imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { getH3PromptEnhancedReferences, isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
+import { writesVideoInPlace } from "@/lib/canvas/video-node-result";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import { buildGenerationConfig, getGenerationCount } from "@/lib/canvas/canvas-generation-helpers";
-import { modelOptionLabel, modelOptionName, resolveModelChannel, resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
+import { videoInputWarnings, videoRequestSettings } from "@/services/api/video";
+import { modelOptionLabel, resolveModelChannel, resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
 
 export type CanvasGenerationPreviewReference = {
@@ -88,26 +90,31 @@ export async function buildCanvasGenerationPreview({
     const referenceImages = combined.map((input) => input.image).filter((image): image is NonNullable<NodeGenerationInput["image"]> => Boolean(image));
     const finalPrompt = mode === "image" ? buildImageReferencePromptText(context.prompt, referenceImages) : context.prompt;
     const channel = resolveModelChannel(config, generationConfig.model);
+    const h3 = includeAllConnected && preset ? getH3PromptEnhancedReferences(preset.workflow) : undefined;
     const workflow = preset
         ? {
               name: preset.name,
               outputNodeId: preset.mapping.outputNodeId,
-              imageLimit: preset.mapping.imageSlots.length,
-              videoLimit: preset.mapping.videoSlots.length,
-              audioLimit: preset.mapping.audioSlots.length,
+              imageLimit: h3?.slots.image.length ?? preset.mapping.imageSlots.length,
+              videoLimit: h3?.slots.video.length ?? preset.mapping.videoSlots.length,
+              audioLimit: h3?.slots.audio.length ?? preset.mapping.audioSlots.length,
           }
         : undefined;
-    const warnings: string[] = [];
-    const mappingError = includeAllConnected && preset ? getH3PromptEnhancedReferences(preset.workflow).error : undefined;
-    if (mappingError) warnings.push(mappingError);
+    const warnings = mode === "video" ? videoInputWarnings(generationConfig, counts) : [];
+    if (h3?.error) warnings.push(h3.error);
     if (workflowId && !preset) warnings.push(i18n.t("canvas.generationPreview.workflowMissing"));
     if (!finalPrompt.trim() && (mode === "text" || mode === "audio")) warnings.push(i18n.t("canvas.generationPreview.promptMissing"));
     if (workflow) {
+        if (mode === "video" && workflow.imageLimit + workflow.videoLimit + workflow.audioLimit > 0 && !counts.image && !counts.video && !counts.audio) {
+            warnings.push(i18n.t("canvas.videoMediaRequired"));
+        }
         if (counts.image > workflow.imageLimit) warnings.push(i18n.t("canvas.generationPreview.referenceOverflow", { kind: i18n.t("canvas.generationPreview.imageKind"), used: counts.image, limit: workflow.imageLimit }));
         if (counts.video > workflow.videoLimit) warnings.push(i18n.t("canvas.generationPreview.referenceOverflow", { kind: i18n.t("canvas.generationPreview.videoKind"), used: counts.video, limit: workflow.videoLimit }));
         if (counts.audio > workflow.audioLimit) warnings.push(i18n.t("canvas.generationPreview.referenceOverflow", { kind: i18n.t("canvas.generationPreview.audioKind"), used: counts.audio, limit: workflow.audioLimit }));
     }
-    const parameters = previewParameters(mode, generationConfig);
+    const output = preset?.workflow[preset.mapping.outputNodeId];
+    const hasAudio = output?.class_type === "VHS_VideoCombine" ? Array.isArray(output.inputs.audio) : undefined;
+    const parameters = previewParameters(mode, generationConfig, hasAudio);
     return {
         nodeId,
         mode,
@@ -145,19 +152,27 @@ function previewLabel(type: CanvasGenerationPreviewReference["type"], index: num
     return i18n.t("canvas.generationPreview.textReference", { index: index + 1 });
 }
 
-function previewParameters(mode: CanvasNodeGenerationMode, config: AiConfig) {
+function previewParameters(mode: CanvasNodeGenerationMode, config: AiConfig, hasAudio?: boolean) {
     const p = (key: string) => i18n.t(`canvas.generationPreview.parameter.${key}`);
     if (mode === "image") return [{ label: p("count"), value: String(getGenerationCount(config.count)) }, { label: p("size"), value: config.size }, { label: p("quality"), value: config.quality }];
     if (mode === "video") {
-        const miniMaxH3 = /minimax[\s_-]*h3/i.test(modelOptionName(config.model || config.videoModel));
-        const resolution = miniMaxH3 ? `${config.vquality === "0.9" ? "0.9" : "0.4"} MP` : ["0.4", "0.9"].includes(config.vquality) ? "720p" : config.vquality;
-        return [{ label: p("duration"), value: i18n.t("common.durationSeconds", { seconds: config.videoSeconds }) }, { label: p("size"), value: config.size }, { label: p("quality"), value: resolution }, { label: p("generateAudio"), value: i18n.t(config.videoGenerateAudio === "true" ? "canvas.generationPreview.yes" : "canvas.generationPreview.no") }];
+        const { seedance, mp, resolution } = videoRequestSettings(config);
+        const quality = mp ? config.vquality === "custom" ? config.size : `${resolution} MP` : resolution;
+        const rows = [
+            { label: p("duration"), value: config.videoSeconds === "-1" && seedance ? i18n.t("settingsPanels.video.smart") : i18n.t("common.durationSeconds", { seconds: config.videoSeconds }) },
+            { label: p("size"), value: config.size },
+            { label: p("quality"), value: quality },
+        ];
+        const audio = seedance ? config.videoGenerateAudio === "true" : hasAudio;
+        if (audio !== undefined) rows.push({ label: p("generateAudio"), value: i18n.t(audio ? "canvas.generationPreview.yes" : "canvas.generationPreview.no") });
+        return rows;
     }
     if (mode === "audio") return [{ label: p("voice"), value: config.audioVoice }, { label: p("format"), value: config.audioFormat }, { label: p("speed"), value: config.audioSpeed }];
     return [{ label: p("count"), value: String(getGenerationCount(config.count)) }, { label: p("reasoning"), value: config.reasoningEffort }];
 }
 
 function outputDescription(node: CanvasNodeData | undefined, mode: CanvasNodeGenerationMode) {
+    if (mode === "video" && writesVideoInPlace(node) && node?.metadata?.content) return i18n.t("canvas.videoReplacePreview");
     const emptyOwnNode = node?.type === mode && !node.metadata?.content;
     if (emptyOwnNode) return i18n.t("canvas.generationPreview.writeBack");
     return i18n.t("canvas.generationPreview.createBeside", { kind: i18n.t(`config.channelEditor.capabilities.${mode}`) });

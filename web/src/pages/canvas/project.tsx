@@ -7,8 +7,9 @@ import { useTranslation } from "react-i18next";
 
 import { requestEdit, requestGeneration, requestImageQuestion } from "@/services/api/image";
 import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
-import { requestVideoGeneration, storeGeneratedVideo } from "@/services/api/video";
-import { createVideoDelivery, deliverVideoNodes, generationWriters, registerVideoDeliveryWriter, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
+import { requestVideoGeneration, storeGeneratedVideo, videoInputWarnings } from "@/services/api/video";
+import { clearFailedVideoDelivery, applyDeliveredVideo, createVideoDelivery, deliverVideoNodes, generationWriters, registerVideoDeliveryWriter, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
+import { beginVideoNode, restoreVideoVersion, writesVideoInPlace } from "@/lib/canvas/video-node-result";
 import { defaultConfig, resolveModelWorkflowId, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import { uploadImage } from "@/services/image-storage";
@@ -142,7 +143,7 @@ const VIDEO_NODE_MAX_WIDTH = 420;
 function remapCopiedPromptReferences(metadata: CanvasNodeData["metadata"], idMap: Map<string, string>) {
     if (!metadata) return undefined;
     const remap = (text?: string) => text?.replace(/@\[node:([^\]]+)\]/g, (token, id: string) => idMap.has(id) ? `@[node:${idMap.get(id)}]` : token);
-    return { ...metadata, prompt: remap(metadata.prompt), composerContent: remap(metadata.composerContent), groupId: metadata.groupId ? idMap.get(metadata.groupId) : undefined, videoRetry: undefined, comfyVideoJob: undefined };
+    return { ...metadata, content: remap(metadata.content), prompt: remap(metadata.prompt), composerContent: remap(metadata.composerContent), groupId: metadata.groupId ? idMap.get(metadata.groupId) : undefined, videoRetry: undefined, comfyVideoJob: undefined };
 }
 const VIDEO_NODE_MAX_HEIGHT = 420;
 // Stable empty reference array prevents `... || []` from invalidating CanvasNode's React.memo on every render.
@@ -153,6 +154,11 @@ const NODE_STATUS_IDLE = "idle" as const;
 const NODE_STATUS_LOADING = "loading" as const;
 const NODE_STATUS_SUCCESS = "success" as const;
 const NODE_STATUS_ERROR = "error" as const;
+
+function activeGenerationIds(projectId: string, tasks = useGenerationTaskStore.getState().tasks) {
+    return new Set(tasks.filter((task) => task.projectId === projectId && (task.status === "queued" || task.status === "running"))
+        .flatMap((task) => [task.runningNodeId, task.resultNodeId]));
+}
 
 function generationModeForNode(node?: CanvasNodeData): CanvasNodeGenerationMode {
     if (node?.metadata?.generationMode) return node.metadata.generationMode;
@@ -395,7 +401,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     }, [setGenerationTaskStatus]);
 
     const stopGenerationByRunningId = useCallback((runningId: string) => {
-        const remote = useGenerationTaskStore.getState().tasks.filter((task) => task.projectId === projectId && task.runningNodeId === runningId && (task.status === "queued" || task.status === "running"));
+        const remote = useGenerationTaskStore.getState().tasks.filter((task) => task.projectId === projectId && (task.runningNodeId === runningId || task.resultNodeId === runningId) && (task.status === "queued" || task.status === "running"));
         for (const task of remote) stopRegisteredGeneration(task.id);
         const affectedNodeIds = new Set<string>();
         const affectedControllers = new Set<AbortController>();
@@ -517,12 +523,12 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 historyCommitTimerRef.current = null;
             }
         };
-    }, [activeChatId, backgroundMode, chatSessions, connections, createHistoryEntry, nodes, projectLoaded, showImageInfo]);
+    }, [activeChatId, backgroundMode, chatSessions, connections, createHistoryEntry, nodes, projectLoaded, showImageInfo, isNodeDragging]);
 
     useEffect(() => {
-        if (!projectLoaded || historyPausedRef.current) return;
+        if (!projectLoaded || isNodeDragging) return;
         updateProject(projectId, { nodes, connections, chatSessions, activeChatId, backgroundMode, showImageInfo });
-    }, [activeChatId, backgroundMode, chatSessions, connections, nodes, projectId, projectLoaded, showImageInfo, updateProject]);
+    }, [activeChatId, backgroundMode, chatSessions, connections, nodes, projectId, projectLoaded, showImageInfo, updateProject, isNodeDragging]);
 
     useEffect(() => {
         if (!dialogNodeId) setNodeImageSettingsOpen(false);
@@ -1081,7 +1087,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             historyCommitTimerRef.current = null;
         }
         applyingHistoryRef.current = true;
-        setNodes(entry.nodes);
+        const restored = resetInterruptedGeneration(entry.nodes);
+        setNodes(restored);
         setConnections(entry.connections);
         setChatSessions(entry.chatSessions);
         setActiveChatId(entry.activeChatId);
@@ -1091,27 +1098,37 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         setSelectedConnectionId(null);
         setContextMenu(null);
         setTimeout(() => {
-            lastHistoryRef.current = entry;
+            lastHistoryRef.current = { ...entry, nodes: restored };
             applyingHistoryRef.current = false;
             setHistoryState({ canUndo: historyRef.current.past.length > 0, canRedo: historyRef.current.future.length > 0 });
         });
     }, []);
 
+    const historyBlocked = useCallback(() => {
+        const saving = Object.entries(useVideoDeliveries.getState()).some(([key, transfer]) =>
+            transfer.status === "saving" && JSON.parse(key)[0] === projectId);
+        if (!saving && !activeGenerationIds(projectId).size) return false;
+        message.warning(t("canvas.historyBusy"));
+        return true;
+    }, [message, projectId, t]);
+
     const undoCanvas = useCallback(() => {
+        if (historyBlocked()) return;
         const previous = historyRef.current.past.pop();
         const current = lastHistoryRef.current;
         if (!previous || !current) return;
         historyRef.current.future.push(current);
         applyHistory(previous);
-    }, [applyHistory]);
+    }, [applyHistory, historyBlocked]);
 
     const redoCanvas = useCallback(() => {
+        if (historyBlocked()) return;
         const next = historyRef.current.future.pop();
         const current = lastHistoryRef.current;
         if (!next || !current) return;
         historyRef.current.past.push(current);
         applyHistory(next);
-    }, [applyHistory]);
+    }, [applyHistory, historyBlocked]);
 
     // Nudge selected (unlocked) nodes with the arrow keys.
     const moveSelectedNodesBy = useCallback((dx: number, dy: number) => {
@@ -1198,9 +1215,15 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const restoreHistoryItem = useCallback(
         (item: CanvasNodeHistoryItem) => {
             if (!historyNodeId) return;
+            if (useVideoDeliveries.getState()[videoDeliveryKey(projectId, historyNodeId)]?.status === "saving" || activeGenerationIds(projectId).has(historyNodeId)) return;
+            clearFailedVideoDelivery(projectId, historyNodeId);
             setNodes((prev) =>
                 prev.map((node) => {
                     if (node.id !== historyNodeId) return node;
+                    if (node.type === CanvasNodeType.Video) {
+                        if (!item.content || node.metadata?.status === NODE_STATUS_LOADING) return node;
+                        return restoreVideoVersion(node, item);
+                    }
                     const current = node.metadata?.content;
                     return {
                         ...node,
@@ -1218,7 +1241,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 }),
             );
         },
-        [historyNodeId],
+        [historyNodeId, projectId],
     );
 
     const createAndOpenProject = useCallback(() => {
@@ -1268,6 +1291,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     // Notify the browser when a generation task finishes while the page is in the background.
     const generationTasks = useGenerationTaskStore((state) => state.tasks);
+    const activeVideoIds = useMemo(() => activeGenerationIds(projectId, generationTasks), [generationTasks, projectId]);
     const generationTasksRef = useRef(generationTasks);
     useEffect(() => {
         const previous = generationTasksRef.current;
@@ -1697,6 +1721,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     useEffect(() => {
         const handleKeyDown = (event: KeyboardEvent) => {
+            if (document.fullscreenElement || event.target instanceof HTMLMediaElement) return;
             const target = event.target instanceof Element ? event.target : null;
             if (target?.closest("input,textarea,select,[contenteditable='true'],[data-canvas-shortcuts-ignore],.ant-modal,.ant-drawer,.ant-popover,.ant-dropdown,.ant-select-dropdown,.ant-picker-dropdown")) return;
 
@@ -1910,9 +1935,10 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     }, []);
 
     const downloadNodeImage = useCallback((node: CanvasNodeData) => {
+        if (useVideoDeliveries.getState()[videoDeliveryKey(projectId, node.id)]) return void message.warning(t("canvas.videoNotSaved"));
         if ((node.type !== CanvasNodeType.Image && node.type !== CanvasNodeType.Video && node.type !== CanvasNodeType.Audio) || !node.metadata?.content) return;
         saveAs(node.metadata.content, `canvas-${node.type}-${node.id}.${node.type === CanvasNodeType.Video ? "mp4" : node.type === CanvasNodeType.Audio ? audioExtension(node.metadata.mimeType) : imageExtension(node.metadata.content)}`);
-    }, []);
+    }, [message, projectId, t]);
 
     const downloadBatchImage = useCallback((node: CanvasNodeData, imageId: string) => {
         const image = node.metadata?.images?.find((item) => item.id === imageId);
@@ -1922,6 +1948,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     const saveNodeAsset = useCallback(
         async (node: CanvasNodeData) => {
+            if (useVideoDeliveries.getState()[videoDeliveryKey(projectId, node.id)]) return void message.warning(t("canvas.videoNotSaved"));
             const storageKey = node.metadata?.storageKey;
             if (storageKey && useAssetStore.getState().assets.some((item) => "storageKey" in item.data && item.data.storageKey === storageKey)) {
                 message.info(t("canvas.projectPage.assetExists"));
@@ -2365,6 +2392,11 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string, confirmedReferences?: NodeGenerationContext) => {
             const { setNodes, setConnections } = generationWriters(projectId);
             const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
+            if (!sourceNode) return;
+            if (mode === "video" && (activeGenerationIds(projectId).has(nodeId) || useVideoDeliveries.getState()[videoDeliveryKey(projectId, nodeId)]?.status === "saving")) {
+                message.warning(t("canvas.videoBusy"));
+                return;
+            }
             const generationConfig = buildGenerationConfig(effectiveConfig, sourceNode, mode);
             if (!isAiConfigReady(generationConfig, generationConfig.model)) {
                 openConfigDialog(true);
@@ -2426,6 +2458,20 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     throw new Error(t("canvas.referencePreviewChanged"));
                 }
                 const selectedContext = confirmedReferences ?? context;
+                if (mode === "video") {
+                    const [warning] = videoInputWarnings(generationConfig, {
+                        image: selectedContext.referenceImages.length,
+                        video: selectedContext.referenceVideos.length,
+                        audio: selectedContext.referenceAudios.length,
+                    });
+                    if (warning) throw new Error(warning);
+                    if (includeAllConnected && !selectedContext.referenceImages.length && !selectedContext.referenceVideos.length && !selectedContext.referenceAudios.length) {
+                        throw new Error(t("canvas.videoMediaRequired"));
+                    }
+                }
+                if (selectedContext.referenceVideos.some((video) => useVideoDeliveries.getState()[videoDeliveryKey(projectId, video.id)])) {
+                    throw new Error(t("canvas.videoNotSaved"));
+                }
                 // ComfyUI can upload the original stored Blob directly.
                 generationContext = mode === "video" && resolveModelWorkflowId(generationConfig, generationConfig.model) ? selectedContext : await hydrateNodeGenerationContext(selectedContext);
             } catch (error) {
@@ -2603,19 +2649,19 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     const preset = workflowId ? await getComfyWorkflowPreset(workflowId) : null;
                     if (runController.signal.aborted) return;
                     const spec = nodeSizeFromRatio(generationConfig.size, NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
-                    const isEmptyVideoNode = sourceNode?.type === CanvasNodeType.Video && !sourceNode.metadata?.content;
-                    const videoId = isEmptyVideoNode ? nodeId : nanoid();
+                    const inPlace = writesVideoInPlace(sourceNode);
+                    const videoId = inPlace ? nodeId : nanoid();
                     const deliveryId = nanoid();
                     const parent = sourceNode?.position || { x: 0, y: 0 };
                     const videoNode: CanvasNodeData = {
                         id: videoId,
                         type: CanvasNodeType.Video,
                         title: effectivePrompt.slice(0, 32) || "Generated Video",
-                        position: isEmptyVideoNode ? sourceNode.position : { x: parent.x + (sourceNode?.width || spec.width) + 96, y: parent.y },
-                        width: isEmptyVideoNode ? sourceNode.width : spec.width,
-                        height: isEmptyVideoNode ? sourceNode.height : spec.height,
+                        position: inPlace ? sourceNode.position : { x: parent.x + (sourceNode.width || spec.width) + 96, y: parent.y },
+                        width: inPlace ? sourceNode.width : spec.width,
+                        height: inPlace ? sourceNode.height : spec.height,
                         metadata: {
-                            prompt: isEmptyVideoNode ? prompt : effectivePrompt,
+                            prompt,
                             status: NODE_STATUS_LOADING,
                             model: generationConfig.model,
                             size: generationConfig.size,
@@ -2625,6 +2671,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                             watermark: generationConfig.videoWatermark,
                             references: generationReferenceUrls(generationContext),
                             videoRetry: {
+                                taskId: generationTaskIdsRef.current.get(runController),
+                                editorPrompt: prompt,
                                 deliveryId,
                                 prompt: effectivePrompt,
                                 workflowId: workflowId || undefined,
@@ -2638,12 +2686,12 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     };
                     pendingChildIds = [videoId];
                     setNodes((prev) =>
-                        isEmptyVideoNode
-                            ? prev.map((node) => (node.id === nodeId ? { ...node, ...videoNode } : node))
+                        inPlace
+                            ? prev.map((node) => (node.id === nodeId ? beginVideoNode(node, videoNode) : node))
                             : [...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node)), videoNode],
                     );
-                    if (!isEmptyVideoNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: videoId }]);
-                    const controller = startGenerationRequest(videoId, nodeId, nodeId, runController);
+                    if (!inPlace) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: videoId }]);
+                    const controller = inPlace ? runController : startGenerationRequest(videoId, nodeId, nodeId, runController);
                     const taskId = generationTaskIdsRef.current.get(controller);
                     if (taskId) useGenerationTaskStore.getState().setTaskOutput(taskId, videoId);
                     const delivery = createVideoDelivery(projectId, videoId, (video) => {
@@ -2652,28 +2700,17 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                             prev.map((node) =>
                                 node.id === videoId && node.metadata?.videoRetry?.deliveryId === deliveryId
                                     ? {
-                                          ...node,
-                                          width: videoSize.width,
-                                          height: videoSize.height,
-                                          position: { x: node.position.x + node.width / 2 - videoSize.width / 2, y: node.position.y + node.height / 2 - videoSize.height / 2 },
-                                          metadata: {
-                                              ...node.metadata,
-                                              ...videoMetadata(video),
-                                              errorDetails: undefined,
-                                              prompt: isEmptyVideoNode ? node.metadata?.prompt ?? prompt : effectivePrompt,
-                                              model: generationConfig.model,
-                                              size: generationConfig.size,
-                                              seconds: generationConfig.videoSeconds,
-                                              vquality: generationConfig.vquality,
-                                              generateAudio: generationConfig.videoGenerateAudio,
-                                              watermark: generationConfig.videoWatermark,
-                                              references: generationReferenceUrls(generationContext),
-                                          },
+                                          ...applyDeliveredVideo(node, video),
+                                          ...(inPlace && sourceNode.metadata?.content ? {} : {
+                                              width: videoSize.width,
+                                              height: videoSize.height,
+                                              position: { x: node.position.x + node.width / 2 - videoSize.width / 2, y: node.position.y + node.height / 2 - videoSize.height / 2 },
+                                          }),
                                       }
                                     : node,
                             ),
                         );
-                    });
+                    }, taskId);
                     try {
                         const result = await requestVideoGeneration(generationConfig, effectivePrompt, generationContext.referenceImages, generationContext.referenceVideos, generationContext.referenceAudios, {
                             signal: controller.signal,
@@ -2688,9 +2725,12 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                                     ? { ...node, metadata: { ...node.metadata, comfyVideoJob: job } } : node));
                             },
                         });
-                        delivery.succeed(await storeGeneratedVideo(result));
+                        const saved = await storeGeneratedVideo(result);
+                        if (controller.signal.aborted) return delivery.cancel();
+                        delivery.succeed(saved);
                     } catch (error) {
-                        delivery.fail();
+                        if (controller.signal.aborted) delivery.cancel();
+                        else delivery.fail();
                         const errorDetails = error instanceof Error ? error.message : String(error);
                         deliverVideoNodes(projectId, (prev) => prev.map((node) => node.id === videoId && node.metadata?.videoRetry?.deliveryId === deliveryId
                             ? { ...node, metadata: { ...node.metadata, status: controller.signal.aborted ? NODE_STATUS_IDLE : NODE_STATUS_ERROR, errorDetails } } : node));
@@ -2842,6 +2882,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             const { setNodes } = generationWriters(projectId);
             const transfer = useVideoDeliveries.getState()[videoDeliveryKey(projectId, node.id)];
             if (transfer) { transfer.retry?.(); return; }
+            if (node.type === CanvasNodeType.Video && activeGenerationIds(projectId).has(node.id)) return;
             const videoRetry = node.type === CanvasNodeType.Video ? node.metadata?.videoRetry : undefined;
             if (node.type === CanvasNodeType.Video && !videoRetry) {
                 message.warning(t("canvas.videoRetryUnavailable"));
@@ -2923,10 +2964,10 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     if (controller.signal.aborted) return;
                     const taskId = generationTaskIdsRef.current.get(controller);
                     const deliveryId = nanoid();
-                    setNodes((items) => items.map((item) => item.id === node.id ? { ...item, metadata: { ...item.metadata, videoRetry: { ...videoRetry, deliveryId }, comfyVideoJob: undefined } } : item));
+                    setNodes((items) => items.map((item) => item.id === node.id ? { ...item, metadata: { ...item.metadata, videoRetry: { ...videoRetry, deliveryId, taskId }, comfyVideoJob: undefined } } : item));
                     const delivery = createVideoDelivery(projectId, node.id, (video) => deliverVideoNodes(projectId, (prev) =>
                         prev.map((item) => item.id === node.id && item.metadata?.videoRetry?.deliveryId === deliveryId
-                            ? { ...item, metadata: { ...item.metadata, ...videoMetadata(video), errorDetails: undefined } } : item)));
+                            ? applyDeliveredVideo(item, video) : item)), taskId);
                     try {
                         const result = await requestVideoGeneration(generationConfig, prompt, videoRetry.images, videoRetry.videos, videoRetry.audios, {
                             signal: controller.signal,
@@ -2941,9 +2982,12 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                                     ? { ...item, metadata: { ...item.metadata, comfyVideoJob: job } } : item));
                             },
                         });
-                        delivery.succeed(await storeGeneratedVideo(result));
+                        const saved = await storeGeneratedVideo(result);
+                        if (controller.signal.aborted) return delivery.cancel();
+                        delivery.succeed(saved);
                     } catch (error) {
-                        delivery.fail();
+                        if (controller.signal.aborted) delivery.cancel();
+                        else delivery.fail();
                         throw error;
                     }
                     return;
@@ -3012,7 +3056,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 terminalStatus = "failed";
                 const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
                 message.error(errorDetails);
-                setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: item.metadata?.content ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: item.metadata?.content ? undefined : errorDetails, images: item.metadata?.images?.map((image) => (image.id === imageId ? { ...image, status: NODE_STATUS_ERROR, errorDetails } : image)) } } : item)));
+                setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: item.type !== CanvasNodeType.Video && item.metadata?.content ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails, images: item.metadata?.images?.map((image) => (image.id === imageId ? { ...image, status: NODE_STATUS_ERROR, errorDetails } : image)) } } : item)));
             } finally {
                 finishGenerationRequest(node.id, controller, terminalStatus);
                 setRunningNodeId(null);
@@ -3351,7 +3395,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             ) : (
                 <CanvasNodePromptPanel
                     node={panelNode}
-                    isRunning={runningNodeId === panelNode.id}
+                    isRunning={runningNodeId === panelNode.id || (panelNode.type === CanvasNodeType.Video && activeVideoIds.has(panelNode.id))}
                     mentionReferences={mentionReferencesByNodeId.get(panelNode.id) || EMPTY_REFERENCES}
                     references={buildNodeReferences(panelNode.id)}
                     onPromptChange={handleNodePromptChange}
@@ -3366,7 +3410,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     }}
                 />
             ),
-        [buildNodeReferences, configInputsById, confirmStopGeneration, handleConfigNodeChange, handleGenerateNode, handleNodePromptChange, handlePreviewGeneration, mentionReferencesByNodeId, renderPluginPanel, runningNodeId],
+        [activeVideoIds, buildNodeReferences, configInputsById, confirmStopGeneration, handleConfigNodeChange, handleGenerateNode, handleNodePromptChange, handlePreviewGeneration, mentionReferencesByNodeId, renderPluginPanel, runningNodeId],
     );
 
     const renderNodeContentPanel = useCallback(
@@ -3420,8 +3464,13 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     projectId={projectId}
                     onCancelTask={stopGenerationByRunningId}
                     onFocusTask={focusNode}
-                    onRetryTask={(originNodeId) => {
+                    onRetryTask={(originNodeId, taskId) => {
                         const node = nodesRef.current.find((item) => item.id === originNodeId);
+                        const task = useGenerationTaskStore.getState().tasks.find((item) => item.id === taskId);
+                        if ((task?.mode === "video" || node?.type === CanvasNodeType.Video) && node?.metadata?.videoRetry?.taskId !== taskId) {
+                            message.warning(t("canvas.videoRetryUnavailable"));
+                            return;
+                        }
                         if (node) void handleRetryNode(node);
                     }}
                     missingMediaCount={missingMedia.length}

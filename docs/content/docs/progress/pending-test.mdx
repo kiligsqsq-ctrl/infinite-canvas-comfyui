@@ -5,6 +5,9 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Check desktop video fullscreen, keyboard isolation, in-place generation, failed saves, cancel/recovery, stale task retries, undo and historical settings. Verify persistence after holding a node through completion and switching canvases.
+- Check text mentions after moving or disconnecting inputs, backwards links, config inputs, channel switches, custom sizes, duration, output audio and reference limits against the submitted job.
+
 - v0.5.4: Compare conflicted saves, verify per-project migration, stale window write rejection, reversible recycling with historical and shared references protected, and workflow preset import/export.
 - Check cross-canvas delivery for each modality, recovery from the task list, and targeted cancellation on different ComfyUI versions. Global interrupt must not be used.
 - Check time-based frame extraction, WAV from mono/stereo videos up to five minutes and 256 MB, edge visibility and other upscale estimates. Measure the three-second first-frame target with actual H.264 output, then test H.265 separately.

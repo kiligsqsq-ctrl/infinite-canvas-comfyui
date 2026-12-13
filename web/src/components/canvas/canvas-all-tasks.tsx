@@ -38,7 +38,7 @@ export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
                 <div className="flex gap-2">
                     {project ? <Link className="underline" to={`/canvas/${encodeURIComponent(task.projectId)}?nodeId=${encodeURIComponent(task.resultNodeId || task.runningNodeId)}`}>{project.title}</Link> : null}
                     {active ? <button className="underline" type="button" onClick={() => stopRegisteredGeneration(task.id)}>{t("canvas.taskCenter.cancel")}</button> : null}
-                    {result && (!result.metadata?.storageKey || result.metadata.missingMedia) && <button disabled={recovering} className="underline" type="button" onClick={() => void recover(task.projectId, result)}>{t("canvas.videoRecover")}</button>}
+                    {result && (task.status === "unconfirmed" || !result.metadata?.storageKey || result.metadata.missingMedia || result.metadata.status === "error") && <button disabled={recovering} className="underline" type="button" onClick={() => void recover(task.projectId, result)}>{t("canvas.videoRecover")}</button>}
                 </div>
             </li>})}
         </ul>
