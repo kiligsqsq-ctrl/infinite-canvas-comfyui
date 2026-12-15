@@ -50,16 +50,22 @@ jobs:
         run: npm test
 
       - name: Build web app
-        working-directory: desktop
-        run: npm run build:web
+        working-directory: web
+        run: npm run build
 
       - name: Smoke test built web app
         working-directory: desktop
         run: npm run smoke:web
 
-      - name: Build web and Windows installer
+      - name: Smoke test canvas
         working-directory: desktop
-        run: npm run dist
+        run: npm run smoke:web -- --canvas
+
+      - name: Package verified web build for Windows
+        working-directory: desktop
+        run: |
+          npm run build:icon
+          npm run dist:prepared
 
       - name: Verify release artifacts
         shell: pwsh

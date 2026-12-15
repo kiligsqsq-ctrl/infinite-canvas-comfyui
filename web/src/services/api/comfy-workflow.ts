@@ -1,7 +1,7 @@
 import axios from "axios";
 
 import { planWorkflowReferences } from "@/lib/canvas/comfy-reference-plan";
-import { validateWorkflowMapping } from "@/lib/canvas/comfy-workflow-mapping";
+import { validatePictureReferences, validateSubmittedGraph, validateWorkflowMapping } from "@/lib/canvas/comfy-workflow-mapping";
 import { isComfyFrameCountInput } from "@/lib/canvas/comfy-workflow-bindings";
 import { videoPresetSize } from "@/lib/canvas/video-preset-size";
 import { isDesktopRuntime, isLocalMediaTarget, localMediaPlaybackUrl } from "@/lib/desktop-runtime";
@@ -81,6 +81,7 @@ export async function runComfyWorkflow({ workflowId, workflowUpdatedAt, capabili
     if (workflowUpdatedAt && workflowUpdatedAt !== preset.updatedAt) throw new Error("工作流已更改，请重新确认映射与参考素材。");
     const mapping = preset.mapping;
     validateWorkflowMapping(preset.workflow, mapping, capability);
+    if (capability === "video") validatePictureReferences(prompt, images.length);
     const references = { image: images, video: videos, audio: audios };
     const { workflow, routes } = planWorkflowReferences(preset.workflow, mapping, { image: images.length, video: videos.length, audio: audios.length });
     const comfyUrl = normalizeComfyUrl(config.baseUrl);
@@ -103,10 +104,12 @@ export async function runComfyWorkflow({ workflowId, workflowUpdatedAt, capabili
     applyDirectSizeBindings(workflow, mapping, params);
     setBinding(workflow, mapping.seed, Math.floor(Math.random() * Number.MAX_SAFE_INTEGER));
 
-    await Promise.all(routes.map(async ({ kind, index, loaders }) => {
+    const uploads = await Promise.all(routes.map(async ({ kind, index, loaders }) => {
         const path = await uploadInput(references[kind][index], kind, index, comfyUrl, headers, signal);
         for (const loader of loaders) setBinding(workflow, loader, path);
+        return loaders.map(loader => ({ loader, path }));
     }));
+    const submitted = validateSubmittedGraph(workflow, mapping, capability, prompt, uploads.flat());
 
     // The output branch was selected before upload. Never delete invalid inputs and resubmit a different graph.
     const outputNodeId = String(mapping.outputNodeId || "");
@@ -115,7 +118,7 @@ export async function runComfyWorkflow({ workflowId, workflowUpdatedAt, capabili
         try {
             const response = await axios.post<{ prompt_id?: string }>(
                 `${comfyUrl}/prompt`,
-                { prompt: workflow, client_id: clientId },
+                { prompt: submitted, client_id: clientId },
                 // Let an in-flight submission return its ID so a stop can cancel exactly this job.
                 { headers: { ...headers, "Content-Type": "application/json" }, timeout: 30000 },
             );
@@ -145,7 +148,8 @@ export async function runComfyWorkflow({ workflowId, workflowUpdatedAt, capabili
         const service = new URL(comfyUrl);
         onVideoJob?.({ promptId, origin: service.origin, servicePath: service.pathname, outputNodeId });
     }
-    const cancelListener = () => void cancelComfyPrompt(comfyUrl, headers, promptId).then((confirmed) => { if (!confirmed) onCancelUnconfirmed?.(promptId); });
+    let canceling: Promise<boolean> | undefined;
+    const cancelListener = () => { canceling ??= cancelComfyPrompt(comfyUrl, headers, promptId); };
     if (signal?.aborted) cancelListener();
     else signal?.addEventListener("abort", cancelListener, { once: true });
 
@@ -164,6 +168,7 @@ export async function runComfyWorkflow({ workflowId, workflowUpdatedAt, capabili
     } finally {
         signal?.removeEventListener("abort", cancelListener);
         completion?.close();
+        if (canceling && !await canceling) onCancelUnconfirmed?.(promptId);
     }
 }
 
@@ -530,10 +535,11 @@ function historyError(messages: unknown[] | undefined) {
     return failure?.[1]?.exception_message || failure?.[1]?.exception_type || "未知错误";
 }
 
-async function cancelComfyPrompt(comfyUrl: string, headers: Record<string, string>, promptId: string) {
+export async function cancelComfyPrompt(comfyUrl: string, headers: Record<string, string>, promptId: string) {
+    let accepted = false;
     try {
         const response = await fetch(`${comfyUrl}/api/jobs/${encodeURIComponent(promptId)}/cancel`, { method: "POST", headers, signal: AbortSignal.timeout(5000) });
-        if (response.ok) return true;
+        accepted = response.ok && !response.headers?.get("content-type")?.includes("text/html");
     } catch {
         // Fall through to the standard ComfyUI queue endpoints.
     }
@@ -547,7 +553,10 @@ async function cancelComfyPrompt(comfyUrl: string, headers: Record<string, strin
             if (!jobs.every((row) => Array.isArray(row) && row.length >= 2)) return null;
             return { pending: queue_pending.some((row) => String(row[1]) === promptId), present: jobs.some((row) => String(row[1]) === promptId) };
         };
-        if (!(await readQueue())?.pending) return false;
+        const state = await readQueue();
+        if (!state) return false;
+        if (!state.present) return accepted;
+        if (!state.pending) return false;
         const deleted = await fetch(`${comfyUrl}/queue`, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ delete: [promptId] }), signal: AbortSignal.timeout(5000) });
         return deleted.ok && (await readQueue())?.present === false;
         // Never fall back to a global interrupt: the next user's job may start during the request.

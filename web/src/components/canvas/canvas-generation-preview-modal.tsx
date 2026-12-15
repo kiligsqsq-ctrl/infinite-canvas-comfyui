@@ -101,6 +101,7 @@ function ReferenceItem({ reference, border, fill }: { reference: CanvasGeneratio
                     <div className="mt-1 break-words text-xs leading-5">
                         <div>{t("canvas.generationPreview.loader")} {ids(route.loaders.map(loader => loader.nodeId))}</div>
                         {route.bridgeIds.length ? <div>{t("canvas.generationPreview.bridge")} {ids(route.bridgeIds)}</div> : null}
+                        {route.ports?.length ? <div>{t("canvas.generationPreview.receiver")} {route.ports.join("、")}</div> : null}
                         {route.targetIds.length ? <div>{t("canvas.generationPreview.receiver")} {ids(route.targetIds)}</div> : null}
                         {route.kind === "video" && route.targetIds.length ? (
                             <div>{t("canvas.generationPreview.soundtrack")} {ids(route.videoAudioIds) || t("canvas.generationPreview.notConnected")}</div>

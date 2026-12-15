@@ -1,4 +1,5 @@
 import { getH3PromptEnhancedReferences, h3ReferenceKinds, isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
+import { mediaInputs } from "@/lib/canvas/comfy-workflow-mapping";
 import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping } from "@/types/comfy-workflow";
 
 type Kind = (typeof h3ReferenceKinds)[number];
@@ -9,6 +10,7 @@ export type WorkflowReferenceRoute = {
     loaders: ComfyInputBinding[];
     bridgeIds: string[];
     targetIds: string[];
+    ports?: string[];
     videoAudioIds: string[];
 };
 
@@ -23,6 +25,7 @@ export function planWorkflowReferences(source: ComfyWorkflow, mapping: ComfyWork
     let capacity = 0;
     for (const kind of h3ReferenceKinds) {
         const slots = managed?.slots[kind] ?? mapping[`${kind}Slots`].map(loader => ({ loaders: [loader], inputs: [], bridges: [] }));
+        const generic = managed ? [] : mediaInputs(source, kind);
         capacity += slots.length;
         if (counts[kind] > slots.length) {
             const label = kind === "image" ? "图片" : kind === "video" ? "视频" : "音频";
@@ -32,6 +35,7 @@ export function planWorkflowReferences(source: ComfyWorkflow, mapping: ComfyWork
             const audio = (name: string) => kind === "video" && /video_audio_\d+$/.test(name);
             routes.push({
                 kind, index,
+                ...(!managed && { ports: generic.find(s => s.loader.nodeId === slot.loaders[0].nodeId)?.targets.map(t => `#${t.nodeId}.${t.inputName}`) }),
                 loaders: slot.loaders,
                 bridgeIds: slot.bridges,
                 targetIds: slot.inputs.filter(input => !audio(input.inputName)).map(input => input.nodeId),

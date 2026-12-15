@@ -1,6 +1,6 @@
 import { defaultConfig, resolveModelForCapability, type AiConfig } from "@/stores/use-config-store";
 import i18n from "@/i18n";
-import { resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { imageToDataUrl, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { resolveMediaUrl } from "@/services/file-storage";
 import { imageMetadata, referenceUrl } from "@/lib/canvas/canvas-node-factory";
 import type { NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
@@ -28,6 +28,13 @@ export function generationReferenceUrls(context: { referenceImages: ReferenceIma
         ...context.referenceVideos.map((video) => video.storageKey || video.url).filter((url): url is string => Boolean(url)),
         ...(context.referenceAudios || []).map((audio) => audio.storageKey || audio.url).filter((url): url is string => Boolean(url)),
     ];
+}
+
+export async function resolveEditMask(metadata?: CanvasNodeMetadata): Promise<ReferenceImage | undefined> {
+    if (!metadata?.editMask) return;
+    const dataUrl = await imageToDataUrl(metadata.editMask);
+    if (!dataUrl || metadata.generationType !== "edit") throw new Error("原蒙版已丢失或编辑记录不匹配，请重新选择编辑区域。");
+    return { id: "retry-mask", name: "mask.png", type: "image/png", dataUrl };
 }
 
 export async function resolveMetadataReferences(metadata: CanvasNodeMetadata) {

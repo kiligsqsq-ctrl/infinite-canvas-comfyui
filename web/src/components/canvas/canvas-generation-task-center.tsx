@@ -14,7 +14,7 @@ export function CanvasGenerationTaskCenter({
     onRetry,
 }: {
     projectId: string;
-    onCancel: (runningNodeId: string) => void;
+    onCancel: (taskId: string) => void;
     onFocus: (nodeId: string) => void;
     onRetry?: (originNodeId: string, taskId: string) => void;
 }) {
@@ -54,7 +54,7 @@ export function CanvasGenerationTaskCenter({
                                     <div className="flex shrink-0 gap-1">
                                         <Tooltip title={t("canvas.taskCenter.focus")}><Button type="text" size="small" icon={<Focus className="size-4" />} onClick={() => (onFocus(task.resultNodeId || task.runningNodeId), setOpen(false))} /></Tooltip>
                                         {task.status === "queued" || task.status === "running" ? (
-                                            <Tooltip title={t("canvas.taskCenter.cancel")}><Button type="text" danger size="small" icon={<CircleStop className="size-4" />} onClick={() => onCancel(task.runningNodeId)} /></Tooltip>
+                                            <Tooltip title={t("canvas.taskCenter.cancel")}><Button type="text" danger size="small" icon={<CircleStop className="size-4" />} onClick={() => onCancel(task.id)} /></Tooltip>
                                         ) : (
                                             <>
                                                 {task.status === "failed" && onRetry ? (

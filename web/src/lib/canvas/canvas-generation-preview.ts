@@ -4,7 +4,7 @@ import i18n from "@/i18n";
 import { buildImageReferencePromptText, imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
 import { planWorkflowReferences, type WorkflowReferenceRoute } from "@/lib/canvas/comfy-reference-plan";
-import { validateWorkflowMapping } from "@/lib/canvas/comfy-workflow-mapping";
+import { validatePictureReferences, validateWorkflowMapping } from "@/lib/canvas/comfy-workflow-mapping";
 import { writesVideoInPlace } from "@/lib/canvas/video-node-result";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
@@ -91,7 +91,8 @@ export async function buildCanvasGenerationPreview({
         return {
             nodeId: input.nodeId,
             type: input.type,
-            label: previewLabel(input.type, index),
+            label: mode === "video" && preset && input.type === "image" && /<Picture\s+\d+>/i.test(context.prompt)
+                ? `<Picture ${index + 1}> · ${previewLabel(input.type, index)}` : previewLabel(input.type, index),
             title: input.title,
             previewUrl: "image" in input ? input.image?.dataUrl : "video" in input ? input.video?.url : "audio" in input ? input.audio?.url : undefined,
             text: "text" in input ? input.text : undefined,
@@ -117,6 +118,7 @@ export async function buildCanvasGenerationPreview({
         try {
             if (preset.capability !== mode) throw new Error(i18n.t("canvas.generationPreview.wrongCapability"));
             validateWorkflowMapping(preset.workflow, preset.mapping, preset.capability);
+            if (mode === "video") validatePictureReferences(finalPrompt, counts.image);
             if ((mode !== "video" && (counts.video || counts.audio)) || (mode === "audio" && counts.image)) {
                 throw new Error(i18n.t("canvas.generationPreview.unsupportedMedia"));
             }

@@ -98,6 +98,15 @@ export function diagnoseWorkflow(workflow: ComfyWorkflow, mapping: ComfyWorkflow
 export function validateWorkflowMapping(workflow: ComfyWorkflow, mapping: ComfyWorkflowMapping, capability?: Capability) {
     if (!mapping.outputNodeId || !Object.hasOwn(workflow, mapping.outputNodeId)) throw new Error("找不到工作流输出节点，请检查映射。");
     if (capability) checkGraph(workflow, capability, mapping.outputNodeId);
+    const writers = Object.entries(workflow).flatMap(([nodeId, node]) => {
+        if (!/^MiniMaxH3(?:Audio|Video|Image)?Conditioning/i.test(node.class_type || "")) return [];
+        const writer = typeof node.inputs.prompt === "string" ? { nodeId, inputName: "prompt" } : traceScalar(workflow, node.inputs.prompt, "prompt");
+        if (!writer) throw new Error(`无法追踪 H3 节点 ${nodeId} 的提示词来源，请检查连线。`);
+        return [writer];
+    });
+    if (writers.some(w => w.nodeId !== mapping.prompt?.nodeId || w.inputName !== mapping.prompt?.inputName)) {
+        throw new Error("H3 各采样阶段必须共用映射的正向提示词输入，请检查提示词连线和映射。");
+    }
     if (!mapping.prompt) throw new Error("找不到提示词输入，请在高级映射中指定正向提示词。");
     const used = new Set<string>();
     const check = ({ nodeId, inputName }: ComfyInputBinding) => {
@@ -123,6 +132,46 @@ export function validateWorkflowMapping(workflow: ComfyWorkflow, mapping: ComfyW
         }
         loaders.add(binding.nodeId);
     }
+    const managed = isH3PromptEnhancedWorkflow(workflow) ? getH3PromptEnhancedReferences(workflow) : undefined;
+    if (managed?.error) throw new Error(managed.error);
+    for (const kind of ["image", "video", "audio"] as const) {
+        const bindings = managed?.slots[kind].flatMap(slot => slot.loaders) ?? mapping[`${kind}Slots`];
+        const inputs = mediaInputs(workflow, kind, true, !managed);
+        for (const [index, { loader, targets }] of inputs.entries()) {
+            const position = bindings.findIndex(b => b.nodeId === loader.nodeId && b.inputName === loader.inputName);
+            if (position < 0) throw new Error(`节点 ${loader.nodeId} 的 ${loader.inputName} 未映射，可能沿用旧素材。请重新识别参考槽位。`);
+            if (managed || !targets.length) continue;
+            if (targets.some(t => t.order !== targets[0].order) || inputs.some((s,i) => i !== index && s.targets[0]?.order === targets[0].order)) {
+                throw new Error(`节点 ${loader.nodeId} 的参考端口存在歧义，请检查首尾帧或编号连线。`);
+            }
+            if (position !== index) throw new Error(`参考顺序与 ${targets[0].inputName} 不一致，请重新识别并核对参考槽位。`);
+        }
+    }
+}
+
+export function validatePictureReferences(prompt: string, count: number) {
+    for (const match of prompt.matchAll(/<Picture\s+(\d+)>/gi)) {
+        const index = Number(match[1]);
+        if (index < 1 || index > count) throw new Error(`提示词引用了 ${match[0]}，本次只提交 ${count} 张图片。请重新确认参考。`);
+    }
+}
+
+export function validateSubmittedGraph(workflow: ComfyWorkflow, mapping: ComfyWorkflowMapping, capability: Capability, prompt: string, uploads: { loader: ComfyInputBinding; path: string }[]) {
+    const branch = workflowBranch(workflow, mapping.outputNodeId);
+    if (!branch[mapping.outputNodeId]) throw new Error("成品输出已断开。");
+    checkGraph(branch, capability, mapping.outputNodeId);
+    if (!mapping.prompt || branch[mapping.prompt.nodeId]?.inputs[mapping.prompt.inputName] !== prompt) throw new Error("最终提交的提示词与画布不一致。");
+    for (const { loader, path } of uploads) {
+        if (!path || branch[loader.nodeId]?.inputs[loader.inputName] !== path) throw new Error(`节点 ${loader.nodeId} 的素材与画布不一致或已断开。`);
+    }
+    for (const kind of ["image", "video", "audio"] as const) {
+        for (const { loader } of mediaInputs(branch, kind, true, !isH3PromptEnhancedWorkflow(branch))) {
+            if (!uploads.some(u => u.loader.nodeId === loader.nodeId && u.loader.inputName === loader.inputName)) {
+                throw new Error(`最终提交包含未替换的素材节点 ${loader.nodeId}。`);
+            }
+        }
+    }
+    return branch;
 }
 
 // Only follow data paths. A text field feeding a key, style or negative prompt is not the user's prompt.
@@ -158,10 +207,65 @@ function findPrompt(workflow: ComfyWorkflow, entries: Entry[]) {
     return text.length === 1 ? { nodeId: text[0][0], inputName: "text" } : undefined;
 }
 
+// Follow a media port through single-source transforms. Do not infer an order from IDs.
+export function mediaInputs(workflow: ComfyWorkflow, kind: Capability, strict = false, tracePorts = true) {
+    const entries = Object.entries(workflow);
+    const loaders = entries.flatMap(([nodeId, node]) => {
+        const isLoader = new RegExp("load.*" + kind, "i").test(node.class_type || "");
+        const field = typeof node.inputs[kind] === "string" || (isLoader && kind in node.inputs) ? kind :
+            isLoader && Object.keys(node.inputs).find(key => /^(file|path|filename|file_path)$/i.test(key) || new RegExp("^" + kind + "_?(file|path|filename|url)$", "i").test(key));
+        if (!field) {
+            if (strict && new RegExp("^(?:vhs[_-]?)?load[_-]?" + kind + "(?:$|from|file|path|by|batch|[_ (])", "i").test(node.class_type || "")) {
+                throw new Error(`无法识别素材加载节点 ${nodeId} 的文件字段，请检查输入映射。`);
+            }
+            return [];
+        }
+        const input = node.inputs[field];
+        if (typeof input === "string") return [{ id: nodeId, loader: { nodeId, inputName: field } }];
+        const source = workflow[linked(input) ?? ""];
+        if (source && /^(?:PrimitiveString\w*|String|Text)$/i.test(source.class_type || "")) {
+            const keys = ["value", "string", "text"].filter(key => typeof source.inputs[key] === "string");
+            if (keys.length === 1) return [{ id: nodeId, loader: { nodeId: linked(input)!, inputName: keys[0] } }];
+        }
+        if (strict) throw new Error(`无法追踪素材加载节点 ${nodeId} 的文件来源，请检查连线。`);
+        return [];
+    });
+    if (!tracePorts) return loaders.map(({ loader }) => ({ loader, targets: [] }));
+    const ids = new Set(loaders.map(item => item.id));
+    const ports = new Map<string, Array<ComfyInputBinding & { order: number }>>();
+    for (const [nodeId, node] of entries) {
+        for (const [inputName, wire] of Object.entries(node.inputs)) {
+            const name = inputName.toLowerCase().split(".").pop()!;
+            const numbered = name.match(new RegExp("^(?:ref(?:erence)?_?)?" + kind + "_?(\\d+)$"));
+            const order = numbered ? Number(numbered[1]) : kind !== "image" ? undefined :
+                /^(?:first|start)_?(?:image|frame)$/.test(name) ? 0 : /^(?:last|end)_?(?:image|frame)$/.test(name) ? 1 : undefined;
+            if (order === undefined || !linked(wire)) continue;
+            let id = linked(wire);
+            const visited = new Set<string>();
+            while (id && workflow[id] && !ids.has(id) && !visited.has(id)) {
+                visited.add(id);
+                const wires = Object.entries(workflow[id].inputs).filter(([, value]) => linked(value));
+                const sources = wires.length === 1 ? wires : wires.filter(([key]) => /^(image|video|audio|input|pixels|frames|samples|source|images|value|input_1)$/i.test(key));
+                id = sources.length === 1 ? linked(sources[0][1]) : undefined;
+            }
+            if (!id || !ids.has(id)) {
+                if (strict && ids.size) throw new Error(`无法唯一追踪 ${nodeId}.${inputName} 的参考来源，请检查预处理连线。`);
+                continue;
+            }
+            const targets = ports.get(id) ?? [];
+            targets.push({ nodeId, inputName, order });
+            ports.set(id, targets);
+        }
+    }
+    const slots = loaders.map(({ id, loader }) => ({ loader, targets: ports.get(id) ?? [] }));
+    return slots.sort((a, b) => (a.targets[0]?.order ?? Infinity) - (b.targets[0]?.order ?? Infinity));
+}
+
 // Keep the original API JSON intact. For an explicit save node, reason only about its upstream graph.
 export function workflowBranch(workflow: ComfyWorkflow, outputNodeId: string): ComfyWorkflow {
     const output = workflow[outputNodeId];
-    if (!output || !outputKind(output.class_type || "") || /preview/i.test(output.class_type || "")) return workflow;
+    if (!output || !Object.hasOwn(workflow, outputNodeId)) return workflow;
+    if (!outputKind(output.class_type || "") && Object.values(workflow).some(n => Object.values(n.inputs).some(v => linked(v) === outputNodeId))) return workflow;
     const ids = new Set<string>();
     const pending = [outputNodeId];
     while (pending.length) {
@@ -182,12 +286,7 @@ export function guessMapping(workflow: ComfyWorkflow, capability: Capability, se
     workflow = workflowBranch(workflow, outputNodeId);
     const entries = Object.entries(workflow);
     const h3 = entries.find(([, n]) => /^MiniMaxH3(?:Audio|Video|Image)?Conditioning/i.test(n.class_type || ""));
-    const slots = (kind: Capability) => entries.flatMap(([nodeId, node]) => {
-        const loader = new RegExp("load.*" + kind, "i").test(node.class_type || "");
-        const inputName = typeof node.inputs[kind] === "string" ? kind :
-            loader && Object.keys(node.inputs).find(key => /^(file|path|filename|file_path)$/i.test(key) && typeof node.inputs[key] === "string");
-        return inputName ? [{ nodeId, inputName }] : [];
-    });
+    const slots = (kind: Capability) => mediaInputs(workflow, kind).map(({ loader }) => loader);
     function scalar(pattern: RegExp, type: "number" | "string", skipResize = false) {
         for (const [nodeId, node] of entries) {
             if (skipResize && /upscale|resize|enlarge|super[\s-]*resolution/i.test(node.class_type || "")) continue;

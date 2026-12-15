@@ -5,7 +5,7 @@ import { Download, FileUp, Plus, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { nanoid } from "nanoid";
 
-import { validateCanvasImport } from "@/lib/canvas/validate-canvas-import";
+import { mapCanvasMedia, MissingCanvasMediaError, validateCanvasImport } from "@/lib/canvas/validate-canvas-import";
 import { readZip } from "@/lib/zip";
 import { setMediaBlob } from "@/services/file-storage";
 import { setImageBlob } from "@/services/image-storage";
@@ -59,13 +59,7 @@ export default function CanvasPage() {
                     keys.set(old, key);
                     return key;
                 };
-                const walk = (value: unknown, field = ""): unknown => {
-                    if (typeof value === "string" && (field === "storageKey" || field === "references") && /^(image|video|audio|file):.+/.test(value)) return remapKey(value);
-                    if (Array.isArray(value)) return value.map((item) => walk(item, field));
-                    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, walk(item, key)]));
-                    return value;
-                };
-                const imported = walk(project) as typeof project;
+                const imported = mapCanvasMedia(project, remapKey) as typeof project;
                 for (const item of files) {
                     const blob = zip.get(item.path);
                     if (!blob || !/^(image|video|audio|file):.+/.test(item.storageKey) || blob.size !== item.bytes) throw new Error("Invalid file declared by project backup");
@@ -77,8 +71,8 @@ export default function CanvasPage() {
             }));
             restored.forEach(importProject);
             message.success(t("canvas.imported", { count: data.projects.length }));
-        } catch {
-            message.error(t("canvas.importFailed"));
+        } catch (error) {
+            message.error(error instanceof MissingCanvasMediaError ? error.message : t("canvas.importFailed"));
         } finally {
             if (inputRef.current) inputRef.current.value = "";
         }
@@ -118,7 +112,7 @@ export default function CanvasPage() {
                     <div className="flex items-center gap-2">
                         {selectedIds.length ? (
                             <>
-                                <Button disabled={!hydrated} icon={<Download className="size-4" />} onClick={() => void exportCanvasProjects(projects.filter((project) => selectedIds.includes(project.id)), `${t("canvas.title")}-${selectedIds.length}`)}>
+                                <Button disabled={!hydrated} icon={<Download className="size-4" />} onClick={() => void exportCanvasProjects(projects.filter((project) => selectedIds.includes(project.id)), `${t("canvas.title")}-${selectedIds.length}`).catch(error => message.error(error.message || t("canvas.sidePanel.exportFailed")))}>
                                     {t("canvas.exportSelected")}
                                 </Button>
                                 <Button disabled={!hydrated} onClick={() => setDeleteIds(selectedIds)}>

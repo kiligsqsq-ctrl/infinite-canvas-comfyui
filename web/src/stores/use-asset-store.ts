@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 
+import { canvasTransaction } from "@/services/canvas-project-storage";
 import { nanoid } from "nanoid";
 import { primaryLocalForageStorage } from "@/lib/localforage-storage";
 import { resolveImageUrl, uploadImage } from "@/services/image-storage";
@@ -38,13 +39,47 @@ type AssetStore = {
 
 const ASSET_STORE_KEY = "infinite-canvas:asset_store";
 
+// Write only the local delta. A stale window must neither remove a new asset nor resurrect a deleted one.
+export function mergeAssetChanges(previous: Asset[], current: Asset[], incoming: Asset[]) {
+    const before = new Map(previous.map(a => [a.id, a]));
+    const latest = new Map(current.map(a => [a.id, a]));
+    const after = new Map(incoming.map(a => [a.id, a]));
+    if (before.size !== previous.length || latest.size !== current.length || after.size !== incoming.length) throw new Error("DUPLICATE_ASSET");
+    const changed = new Set<string>();
+    for (const id of new Set([...before.keys(), ...after.keys()])) {
+        const old = JSON.stringify(before.get(id));
+        const next = JSON.stringify(after.get(id));
+        if (old === next) continue;
+        const disk = JSON.stringify(latest.get(id));
+        if (disk !== old && disk !== next) throw new Error("ASSET_CONFLICT");
+        changed.add(id);
+    }
+    return [
+        ...incoming.filter(a => !latest.has(a.id) && changed.has(a.id)),
+        ...current.flatMap(a => !changed.has(a.id) ? [a] : after.has(a.id) ? [after.get(a.id)!] : []),
+    ];
+}
+
+function persistable(assets: Asset[]): Asset[] {
+    return assets.map(a => {
+        if (a.kind === "text" || !a.data.storageKey) return a;
+        const data = a.kind === "image" ? { ...a.data, dataUrl: "" } : { ...a.data, url: "" };
+        return { ...a, data, coverUrl: a.coverUrl?.startsWith("blob:") ? "" : a.coverUrl } as Asset;
+    });
+}
+
 let writable = false;
+let previous: Asset[] = [];
+let pending = Promise.resolve();
 const assetStorage: PersistStorage<AssetStore> = {
     getItem: async (name) => {
         writable = false;
+        await pending;
+        previous = [];
         const value = (await primaryLocalForageStorage.getItem(name)) ?? window.localStorage.getItem(name);
         if (!value) return null;
         const parsed = JSON.parse(value) as StorageValue<AssetStore>;
+        previous = persistable(parsed.state.assets);
         parsed.state.assets = await Promise.all(
             parsed.state.assets.map(async (asset) => {
                 if (asset.kind === "video" && asset.data.storageKey) return { ...asset, data: { ...asset.data, url: await resolveMediaUrl(asset.data.storageKey, asset.data.url) } };
@@ -53,7 +88,7 @@ const assetStorage: PersistStorage<AssetStore> = {
                 if (asset.data.storageKey)
                     return {
                         ...asset,
-                        coverUrl: asset.coverUrl.startsWith("blob:") ? await resolveImageUrl(asset.data.storageKey, asset.coverUrl) : asset.coverUrl,
+                        coverUrl: !asset.coverUrl || asset.coverUrl.startsWith("blob:") ? await resolveImageUrl(asset.data.storageKey) : asset.coverUrl,
                         data: { ...asset.data, dataUrl: await resolveImageUrl(asset.data.storageKey, asset.data.dataUrl) },
                     };
                 if (!asset.data.dataUrl.startsWith("data:image/")) return asset;
@@ -66,7 +101,25 @@ const assetStorage: PersistStorage<AssetStore> = {
     async setItem(name, value) {
         if (!writable) return;
         try {
-            await primaryLocalForageStorage.setItem(name, JSON.stringify(value));
+            const assets = persistable(value.state.assets);
+            pending = pending.then(async () => {
+                if (!writable) return;
+                await canvasTransaction(["app_state"], tx => {
+                    const store = tx.objectStore("app_state");
+                    const read = store.get(name);
+                    read.onsuccess = () => {
+                        try {
+                            const raw = read.result ?? window.localStorage.getItem(name);
+                            const disk = raw ? persistable(JSON.parse(raw).state.assets) : [];
+                            const merged = mergeAssetChanges(previous, disk, assets);
+                            const next = JSON.stringify({ ...value, state: { assets: merged } });
+                            if (next !== read.result) store.put(next, name);
+                        } catch { tx.abort(); }
+                    };
+                });
+                previous = assets;
+            });
+            await pending;
         } catch {
             writable = false;
             useAssetStore.setState({ storageError: true });

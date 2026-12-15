@@ -4,21 +4,16 @@ import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Group, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 import { useTranslation } from "react-i18next";
-import { requestEdit } from "@/services/api/image";
-import { clearFailedVideoDelivery, generationWriters, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
+import { clearFailedVideoDelivery, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
 import { restoreVideoVersion } from "@/lib/canvas/video-node-result";
 import { defaultConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { uploadImage } from "@/services/image-storage";
 import { uploadMediaFile } from "@/services/file-storage";
 import { nanoid } from "nanoid";
-import { getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
-import { assetContentHash, hashBlob } from "@/lib/file-hash";
 import { canvasThemes } from "@/lib/canvas-theme";
-import { useAssetStore, type Asset } from "@/stores/use-asset-store";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { cropDataUrl, splitDataUrl, upscaleDataUrl } from "@/lib/canvas/canvas-image-data";
 import { analyzeCanvas, fixCanvasDiagnostics, type CanvasDiagnostic } from "@/lib/canvas/canvas-diagnostics";
-import { loadCanvasShortcuts, matchesShortcut, type CanvasShortcutMap } from "@/lib/canvas/canvas-shortcuts";
+import { loadCanvasShortcuts, type CanvasShortcutMap } from "@/lib/canvas/canvas-shortcuts";
 import { resolveCanvasPerformanceDecision } from "@/lib/canvas/canvas-performance";
 import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
 import { App, Button, Modal } from "antd";
@@ -33,11 +28,11 @@ import { CanvasRadialMenu } from "@/components/canvas/canvas-radial-menu";
 import { CanvasImageCompareModal, type CompareImage } from "@/components/canvas/canvas-image-compare-modal";
 import { CanvasShortcutSettings } from "@/components/canvas/canvas-shortcut-settings";
 import { CanvasNodeContextMenu } from "@/components/canvas/canvas-context-menu";
-import { CanvasNodeAngleDialog, type CanvasImageAngleParams } from "@/components/canvas/canvas-node-angle-dialog";
-import { CanvasNodeCropDialog, type CanvasImageCropRect } from "@/components/canvas/canvas-node-crop-dialog";
-import { CanvasNodeMaskEditDialog, type CanvasImageMaskEditPayload } from "@/components/canvas/canvas-node-mask-edit-dialog";
-import { CanvasNodeSplitDialog, type CanvasImageSplitParams } from "@/components/canvas/canvas-node-split-dialog";
-import { CanvasNodeUpscaleDialog, type CanvasImageUpscaleParams } from "@/components/canvas/canvas-node-upscale-dialog";
+import { CanvasNodeAngleDialog } from "@/components/canvas/canvas-node-angle-dialog";
+import { CanvasNodeCropDialog } from "@/components/canvas/canvas-node-crop-dialog";
+import { CanvasNodeMaskEditDialog } from "@/components/canvas/canvas-node-mask-edit-dialog";
+import { CanvasNodeSplitDialog } from "@/components/canvas/canvas-node-split-dialog";
+import { CanvasNodeUpscaleDialog } from "@/components/canvas/canvas-node-upscale-dialog";
 import { createCanvasRenderIndex } from "@/lib/canvas/canvas-render-index";
 import { CanvasNodeHoverToolbar, CanvasNodeInfoModal } from "@/components/canvas/canvas-node-hover-toolbar";
 import { InfiniteCanvas } from "@/components/canvas/infinite-canvas";
@@ -45,28 +40,31 @@ import { Minimap } from "@/components/canvas/canvas-mini-map";
 import { CanvasNode } from "@/components/canvas/canvas-node";
 import { CanvasNodePromptPanel } from "@/components/canvas/canvas-node-prompt-panel";
 import { CanvasToolbar } from "@/components/canvas/canvas-toolbar";
-import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
+import { AssetPickerModal } from "@/components/canvas/asset-picker-modal";
 import { CanvasSidePanel } from "@/components/canvas/canvas-side-panel";
 import { CanvasZoomControls } from "@/components/canvas/canvas-zoom-controls";
 import { useCanvasOps } from "@/pages/canvas/hooks/use-canvas-ops";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
-import { useGenerationTaskStore } from "@/stores/use-generation-task-store";
+import { stopRegisteredGeneration, useGenerationTaskStore } from "@/stores/use-generation-task-store";
 import { usePluginHost } from "@/pages/canvas/hooks/use-plugin-host";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
-import { applyNodeConfigPatch, audioMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
+import { applyNodeConfigPatch, audioMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
 import { findGroupDropTarget, findConnectionDropTarget, isConnectionKindCompatible, normalizeConnection } from "@/lib/canvas/canvas-node-geometry";
 import { dragOffset, finishDraggedNodes, moveDraggedNodes, startNodeDrag } from "@/lib/canvas/canvas-node-drag";
-import { audioExtension, buildAngleLabel, buildAnglePrompt, buildGenerationConfig, getGenerationCount, getInputSummary, imageExtension, isAudioFile, isGenerationCanceled } from "@/lib/canvas/canvas-generation-helpers";
+import { audioExtension, getGenerationCount, getInputSummary, imageExtension, isAudioFile } from "@/lib/canvas/canvas-generation-helpers";
 import { getNodeDefinition, isBuiltinNodeType as isBuiltinType, useNodeRegistryVersion } from "@/lib/canvas/node-registry";
 import { registerBuiltinNodes } from "@/components/canvas/nodes/builtin-nodes";
 import { CanvasPluginManagerModal } from "@/components/canvas/canvas-plugin-manager-modal";
 import { CanvasRefreshShell } from "@/components/canvas/canvas-refresh-shell";
 import { CanvasTopBar } from "@/components/canvas/canvas-top-bar";
 import { ConnectionCreateMenu, NodeCreateMenu, type CanvasUploadKind, type PendingConnectionCreate } from "@/components/canvas/canvas-create-menus";
-import { CanvasNodeType, type CanvasAssistantImage, type CanvasConnection, type CanvasNodeData, type CanvasNodeHistoryItem, type CanvasNodeTypeId, type ConnectionHandle, type Position, type SelectionBox } from "@/types/canvas";
+import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type CanvasNodeHistoryItem, type CanvasNodeTypeId, type ConnectionHandle, type Position, type SelectionBox } from "@/types/canvas";
 import { useCanvasDocument } from "./hooks/use-canvas-document";
-import { activeGenerationIds, useCanvasGeneration, type CanvasGenerationTerminalStatus } from "./hooks/use-canvas-generation";
+import { activeGenerationIds, useCanvasGeneration } from "./hooks/use-canvas-generation";
+import { useCanvasAssets, archiveCanvasUpload } from "./hooks/use-canvas-assets";
+import { useCanvasImageEdits } from "./hooks/use-canvas-image-edits";
+import { useCanvasKeyboard } from "./hooks/use-canvas-keyboard";
 
 // Register built-in nodes in the shared registry once when the module loads.
 registerBuiltinNodes();
@@ -110,7 +108,6 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const nodeRegistryVersion = useNodeRegistryVersion((state) => state.version);
     const navigate = useNavigate();
     const [searchParams] = useSearchParams();
-    const handledAssetIdRef = useRef("");
     const containerRef = useRef<HTMLDivElement>(null);
     const imageInputRef = useRef<HTMLInputElement>(null);
     const relinkInputRef = useRef<HTMLInputElement>(null);
@@ -128,7 +125,6 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const effectiveConfig = useEffectiveConfig();
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
-    const addAsset = useAssetStore((state) => state.addAsset);
     const createProject = useCanvasStore((state) => state.createProject);
     const renameProject = useCanvasStore((state) => state.renameProject);
     const deleteProjects = useCanvasStore((state) => state.deleteProjects);
@@ -150,13 +146,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const [compareImages, setCompareImages] = useState<[CompareImage, CompareImage] | null>(null);
     const [canvasShortcuts, setCanvasShortcuts] = useState<CanvasShortcutMap>(() => loadCanvasShortcuts());
     const [shortcutSettingsOpen, setShortcutSettingsOpen] = useState(false);
-    const canvasShortcutsRef = useRef(canvasShortcuts);
-    useEffect(() => {
-        canvasShortcutsRef.current = canvasShortcuts;
-    }, [canvasShortcuts]);
     const [isMiniMapOpen, setIsMiniMapOpen] = useState(false);
     const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
-    const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [missingMediaOpen, setMissingMediaOpen] = useState(false);
     const [toolbarNodeId, setToolbarNodeId] = useState<string | null>(null);
     const [nodeImageSettingsOpen, setNodeImageSettingsOpen] = useState(false);
@@ -165,11 +156,6 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const [editRequestNonce, setEditRequestNonce] = useState(0);
     const [infoNodeId, setInfoNodeId] = useState<string | null>(null);
     const [pluginManagerOpen, setPluginManagerOpen] = useState(false);
-    const [cropNodeId, setCropNodeId] = useState<string | null>(null);
-    const [maskEditNodeId, setMaskEditNodeId] = useState<string | null>(null);
-    const [splitNodeId, setSplitNodeId] = useState<string | null>(null);
-    const [upscaleNodeId, setUpscaleNodeId] = useState<string | null>(null);
-    const [angleNodeId, setAngleNodeId] = useState<string | null>(null);
     const [previewNodeId, setPreviewNodeId] = useState<string | null>(null);
     const [titleEditing, setTitleEditing] = useState(false);
     const [titleDraft, setTitleDraft] = useState("");
@@ -189,11 +175,17 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         selectedNodeIds, setSelectedNodeIds, selectedConnectionId, setSelectedConnectionId, contextMenu, setContextMenu,
         backgroundMode, setBackgroundMode, showImageInfo, setShowImageInfo, projectLoaded, historyState, undoCanvas, redoCanvas,
     } = canvas;
+    const generation = useCanvasGeneration(projectId, canvas, setDialogNodeId);
     const {
-        runningNodeId, setRunningNodeId, activeVideoIds, startGenerationRequest, finishGenerationRequest, generateNodeRef,
-        stopGenerationByRunningId, confirmStopGeneration, handleGenerateNode, handlePreviewGeneration, handleRetryNode,
+        runningNodeId, setRunningNodeId, activeVideoIds, generateNodeRef,
+        confirmStopGeneration, handleGenerateNode, handlePreviewGeneration, handleRetryNode,
         generationPreview, closePreview, confirmPreview,
-    } = useCanvasGeneration(projectId, canvas, setDialogNodeId);
+    } = generation;
+    const {
+        cropNodeId, setCropNodeId, splitNodeId, setSplitNodeId, maskEditNodeId, setMaskEditNodeId,
+        upscaleNodeId, setUpscaleNodeId, angleNodeId, setAngleNodeId,
+        cropImageNode, splitImageNode, maskEditImageNode, upscaleImageNode, generateAngleNode,
+    } = useCanvasImageEdits(projectId, canvas, generation, setDialogNodeId);
     const selectedNodeIdsRef = useRef(selectedNodeIds);
 
     useEffect(() => {
@@ -240,6 +232,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         const rect = containerRef.current?.getBoundingClientRect();
         return screenToCanvas((rect?.left || 0) + (rect?.width || size.width) / 2, (rect?.top || 0) + (rect?.height || size.height) / 2);
     }, [screenToCanvas, size.height, size.width]);
+
+    const { saveNodeAsset, handleAssetInsert, assetPickerOpen, setAssetPickerOpen } = useCanvasAssets(projectId, canvas, getCanvasCenter, setDialogNodeId);
 
     const setConnecting = useCallback((next: ConnectionHandle | null) => {
         connectingParamsRef.current = next;
@@ -803,8 +797,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             await exportCanvasProjects([project], project.title || t("canvas.title"));
             message.success(t("canvas.projectPage.exported"));
         } catch (error) {
-            console.error(error);
-            message.error(t("canvas.sidePanel.exportFailed"));
+            message.error(error instanceof Error ? error.message : t("canvas.sidePanel.exportFailed"));
         } finally {
             hide();
         }
@@ -1184,93 +1177,18 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         if (createTextNodeFromClipboard(text)) message.success(t("canvas.projectPage.clipboardTextAdded"));
     }, [createImageFileNode, createTextNodeFromClipboard, getCanvasCenter, message, t]);
 
-    useEffect(() => {
-        const handleKeyDown = (event: KeyboardEvent) => {
-            if (document.fullscreenElement || event.target instanceof HTMLMediaElement) return;
-            const target = event.target instanceof Element ? event.target : null;
-            if (target?.closest("input,textarea,select,[contenteditable='true'],[data-canvas-shortcuts-ignore],.ant-modal,.ant-drawer,.ant-popover,.ant-dropdown,.ant-select-dropdown,.ant-picker-dropdown")) return;
-
-            const key = event.key.toLowerCase();
-            const isModifierShortcut = event.metaKey || event.ctrlKey;
-            const shortcuts = canvasShortcutsRef.current;
-
-            if (isModifierShortcut && key === "c" && window.getSelection()?.toString()) return;
-
-            if (matchesShortcut(event, shortcuts.undo)) {
-                event.preventDefault();
-                if (event.shiftKey) redoCanvas();
-                else undoCanvas();
-                return;
-            }
-
-            if (matchesShortcut(event, shortcuts.redo)) {
-                event.preventDefault();
-                redoCanvas();
-                return;
-            }
-
-            if (matchesShortcut(event, shortcuts.selectAll)) {
-                event.preventDefault();
-                setSelectedNodeIds(new Set(nodesRef.current.map((node) => node.id)));
-                setSelectedConnectionId(null);
-                setContextMenu(null);
-                setSelectionBox(null);
-                return;
-            }
-
-            if (matchesShortcut(event, shortcuts.copy)) {
-                event.preventDefault();
-                copySelectedNodes();
-                return;
-            }
-
-            if (matchesShortcut(event, shortcuts.paste)) {
-                event.preventDefault();
-                if (!pasteCopiedNodes()) void pasteSystemClipboard();
-                return;
-            }
-
-            if (matchesShortcut(event, shortcuts.delete)) {
-                if (selectedNodeIdsRef.current.size) {
-                    event.preventDefault();
-                    deleteNodes(new Set(selectedNodeIdsRef.current));
-                } else if (selectedConnectionId) {
-                    event.preventDefault();
-                    deleteConnection(selectedConnectionId);
-                }
-            }
-
-            if (!isModifierShortcut && !event.altKey && (key === "arrowleft" || key === "arrowright" || key === "arrowup" || key === "arrowdown")) {
-                if (!selectedNodeIdsRef.current.size) return;
-                event.preventDefault();
-                const step = event.shiftKey ? 10 : 1;
-                const dx = key === "arrowleft" ? -step : key === "arrowright" ? step : 0;
-                const dy = key === "arrowup" ? -step : key === "arrowdown" ? step : 0;
-                moveSelectedNodesBy(dx, dy);
-                return;
-            }
-
-            if (event.key === "Escape") {
-                setSelectedNodeIds(new Set());
-                setSelectedConnectionId(null);
-                setContextMenu(null);
-                setNodeCreatePosition(null);
-                setSelectionBox(null);
-                setConnecting(null);
-                setHoveredNodeId(null);
-                setToolbarNodeId(null);
-                setDialogNodeId(null);
-                setEditingNodeId(null);
-                setInfoNodeId(null);
-                setCropNodeId(null);
-                setMaskEditNodeId(null);
-                setPendingConnectionCreate(null);
-            }
-        };
-
-        window.addEventListener("keydown", handleKeyDown);
-        return () => window.removeEventListener("keydown", handleKeyDown);
-    }, [copySelectedNodes, deleteConnection, deleteNodes, moveSelectedNodesBy, pasteCopiedNodes, pasteSystemClipboard, redoCanvas, selectedConnectionId, setConnecting, undoCanvas]);
+    useCanvasKeyboard(canvas, canvasShortcuts, {
+        copySelectedNodes, pasteCopiedNodes, pasteSystemClipboard, deleteNodes, deleteConnection, moveSelectedNodesBy,
+        clearSelectionBox: useCallback(() => setSelectionBox(null), []),
+        escape: useCallback(() => {
+            deselectCanvas();
+            setNodeCreatePosition(null);
+            setInfoNodeId(null);
+            setCropNodeId(null);
+            setMaskEditNodeId(null);
+            setConnecting(null);
+        }, [deselectCanvas, setConnecting, setCropNodeId, setMaskEditNodeId]),
+    });
 
     const handleConnectStart = useCallback(
         (event: ReactMouseEvent, nodeId: string, handleType: "source" | "target") => {
@@ -1411,73 +1329,6 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         saveAs(image.content, `canvas-image-${node.id}-${image.id}.${imageExtension(image.content)}`);
     }, []);
 
-    const saveNodeAsset = useCallback(
-        async (node: CanvasNodeData) => {
-            if (useVideoDeliveries.getState()[videoDeliveryKey(projectId, node.id)]) return void message.warning(t("canvas.videoNotSaved"));
-            if (useAssetStore.getState().storageError || !useAssetStore.getState().hydrated) return void message.error(t("assets.storageError"));
-            const storageKey = node.metadata?.storageKey;
-            if (storageKey && useAssetStore.getState().assets.some((item) => "storageKey" in item.data && item.data.storageKey === storageKey)) {
-                message.info(t("canvas.projectPage.assetExists"));
-                return;
-            }
-            if (node.type === CanvasNodeType.Text) {
-                const content = node.metadata?.content?.trim();
-                if (!content) return message.error(t("canvas.projectPage.noTextToSave"));
-                addAsset({ kind: "text", title: node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasText"), coverUrl: "", tags: [], source: "Canvas", data: { content }, metadata: { source: "canvas", nodeId: node.id, projectId } });
-                message.success(t("common.addedToAssets"));
-                return;
-            }
-            if (node.type === CanvasNodeType.Audio) {
-                if (!node.metadata?.content) return message.error(t("canvas.projectPage.noAudioToSave"));
-                addAsset({
-                    kind: "audio",
-                    title: node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasAudio"),
-                    coverUrl: "",
-                    tags: [],
-                    source: "Canvas",
-                    data: { url: node.metadata.content, storageKey: node.metadata.storageKey, bytes: node.metadata.bytes || 0, mimeType: node.metadata.mimeType || "audio/mpeg", durationMs: node.metadata.durationMs },
-                    metadata: { source: "canvas", nodeId: node.id, projectId, prompt: node.metadata?.prompt },
-                });
-                message.success(t("common.addedToAssets"));
-                return;
-            }
-            if (node.type === CanvasNodeType.Video) {
-                if (!node.metadata?.content) return message.error(t("canvas.projectPage.noVideoToSave"));
-                addAsset({
-                    kind: "video",
-                    title: node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasVideo"),
-                    coverUrl: "",
-                    tags: [],
-                    source: "Canvas",
-                    data: { url: node.metadata.content, storageKey: node.metadata.storageKey, width: node.width, height: node.height, bytes: node.metadata.bytes || 0, mimeType: node.metadata.mimeType || "video/mp4" },
-                    metadata: { source: "canvas", nodeId: node.id, projectId, prompt: node.metadata?.prompt },
-                });
-                message.success(t("common.addedToAssets"));
-                return;
-            }
-            if (!node.metadata?.content) return message.error(t("canvas.projectPage.noImageToSave"));
-            const dataUrl = node.metadata.storageKey ? "" : node.metadata.content;
-            addAsset({
-                kind: "image",
-                title: node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasImage"),
-                coverUrl: node.metadata.content,
-                tags: [],
-                source: "Canvas",
-                data: {
-                    dataUrl,
-                    storageKey: node.metadata.storageKey,
-                    width: node.metadata.naturalWidth || node.width,
-                    height: node.metadata.naturalHeight || node.height,
-                    bytes: node.metadata.bytes || getDataUrlByteSize(dataUrl),
-                    mimeType: node.metadata.mimeType || "image/png",
-                },
-                metadata: { source: "canvas", nodeId: node.id, projectId, prompt: node.metadata?.prompt },
-            });
-            message.success(t("common.addedToAssets"));
-        },
-        [addAsset, message, t, projectId],
-    );
-
     const createImageReversePromptNodes = useCallback(
         (node: CanvasNodeData) => {
             if (node.type !== CanvasNodeType.Image || !node.metadata?.content) {
@@ -1515,206 +1366,6 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             setContextMenu(null);
         },
         [effectiveConfig.model, effectiveConfig.textModel, message, t],
-    );
-
-    const cropImageNode = useCallback(async (node: CanvasNodeData, crop: CanvasImageCropRect) => {
-        if (!node.metadata?.content) return;
-        const cropped = await cropDataUrl(node.metadata.content, crop);
-        const image = await uploadImage(cropped);
-        const width = Math.min(node.width, Math.max(220, image.width));
-        const childId = nanoid();
-        const child: CanvasNodeData = {
-            id: childId,
-            type: CanvasNodeType.Image,
-            title: "Cropped Image",
-            position: { x: node.position.x + node.width + 96, y: node.position.y },
-            width,
-            height: width * (image.height / image.width),
-            metadata: {
-                ...imageMetadata(image),
-                prompt: node.metadata?.prompt,
-            },
-        };
-        setNodes((prev) => [...prev, child]);
-        setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: node.id, toNodeId: childId }]);
-        setSelectedNodeIds(new Set([childId]));
-        setDialogNodeId(childId);
-        setCropNodeId(null);
-    }, []);
-
-    const splitImageNode = useCallback(
-        async (node: CanvasNodeData, params: CanvasImageSplitParams) => {
-            if (!node.metadata?.content) return;
-            setSplitNodeId(null);
-            const pieces = await splitDataUrl(node.metadata.content, params);
-            const gap = 16;
-            const cellWidth = node.width / params.columns;
-            const cellHeight = node.height / params.rows;
-            const startX = node.position.x + node.width + 96;
-            const startY = node.position.y;
-            const childNodes = await Promise.all(
-                pieces.map(async (piece) => {
-                    const image = await uploadImage(piece.dataUrl);
-                    const id = nanoid();
-                    return {
-                        id,
-                        type: CanvasNodeType.Image,
-                        title: t("canvas.projectPage.splitTitle", { name: node.title || t("assets.kinds.image"), row: piece.row + 1, column: piece.column + 1 }),
-                        position: { x: startX + piece.column * (cellWidth + gap), y: startY + piece.row * (cellHeight + gap) },
-                        width: cellWidth,
-                        height: cellHeight,
-                        metadata: {
-                            ...imageMetadata(image),
-                            prompt: node.metadata?.prompt,
-                        },
-                    } satisfies CanvasNodeData;
-                }),
-            );
-            setNodes((prev) => [...prev, ...childNodes]);
-            setConnections((prev) => [...prev, ...childNodes.map((child) => ({ id: nanoid(), fromNodeId: node.id, toNodeId: child.id }))]);
-            setSelectedNodeIds(new Set(childNodes.map((child) => child.id)));
-            setSelectedConnectionId(null);
-            setDialogNodeId(null);
-            message.success(t("canvas.projectPage.splitSuccess", { count: childNodes.length }));
-        },
-        [message, t],
-    );
-
-    const maskEditImageNode = useCallback(
-        async (node: CanvasNodeData, payload: CanvasImageMaskEditPayload) => {
-            const { setNodes, setConnections } = generationWriters(projectId);
-            if (!node.metadata?.content) return;
-            const generationConfig = { ...buildGenerationConfig(effectiveConfig, node, "image"), count: "1", size: node.metadata?.size || "auto" };
-            if (!isAiConfigReady(generationConfig, generationConfig.model)) {
-                openConfigDialog(true);
-                return;
-            }
-            const userPrompt = payload.prompt.trim();
-            const prompt = t("canvas.projectPage.maskPrompt", { prompt: userPrompt });
-            const childId = nanoid();
-            const source = { id: node.id, name: `${node.title || node.id}.png`, type: node.metadata.mimeType || "image/png", dataUrl: node.metadata.content, storageKey: node.metadata.storageKey };
-            const generationMetadata = buildImageGenerationMetadata("edit", generationConfig, 1, [source]);
-            setMaskEditNodeId(null);
-            setRunningNodeId(childId);
-            setNodes((prev) => [
-                ...prev,
-                {
-                    id: childId,
-                    type: CanvasNodeType.Image,
-                    title: userPrompt.slice(0, 32) || t("canvas.projectPage.maskResult"),
-                    position: { x: node.position.x + node.width + 96, y: node.position.y },
-                    width: node.width,
-                    height: node.height,
-                    metadata: { prompt, status: NODE_STATUS_LOADING, ...generationMetadata },
-                },
-            ]);
-            setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: node.id, toNodeId: childId }]);
-            setSelectedNodeIds(new Set([childId]));
-            setSelectedConnectionId(null);
-            setDialogNodeId(childId);
-            const controller = startGenerationRequest(childId, node.id, childId);
-            let terminalStatus: CanvasGenerationTerminalStatus = "completed";
-            try {
-                const image = await requestEdit(generationConfig, prompt, [source], { id: `${node.id}-mask`, name: "mask.png", type: "image/png", dataUrl: payload.maskDataUrl }, { signal: controller.signal }).then((items) => items[0]);
-                const uploaded = await uploadImage(image.dataUrl);
-                const size = fitNodeSize(uploaded.width, uploaded.height, node.width, node.height);
-                setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt, ...generationMetadata } } : item)));
-            } catch (error) {
-                if (isGenerationCanceled(error)) return;
-                terminalStatus = "failed";
-                const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.maskFailed");
-                message.error(errorDetails);
-                setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails } } : item)));
-            } finally {
-                finishGenerationRequest(childId, controller, terminalStatus);
-                setRunningNodeId(null);
-            }
-        },
-        [effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest, t],
-    );
-
-    const upscaleImageNode = useCallback(async (node: CanvasNodeData, params: CanvasImageUpscaleParams) => {
-        if (!node.metadata?.content) return;
-        setUpscaleNodeId(null);
-        const upscaled = await upscaleDataUrl(node.metadata.content, params);
-        const image = await uploadImage(upscaled);
-        const size = fitNodeSize(image.width, image.height);
-        const childId = nanoid();
-        const child: CanvasNodeData = {
-            id: childId,
-            type: CanvasNodeType.Image,
-            title: "Upscaled Image",
-            position: { x: node.position.x + node.width + 96, y: node.position.y },
-            width: size.width,
-            height: size.height,
-            metadata: {
-                ...imageMetadata(image),
-                prompt: node.metadata?.prompt,
-            },
-        };
-        setNodes((prev) => [...prev, child]);
-        setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: node.id, toNodeId: childId }]);
-        setSelectedNodeIds(new Set([childId]));
-        setDialogNodeId(childId);
-    }, []);
-
-    const generateAngleNode = useCallback(
-        async (node: CanvasNodeData, params: CanvasImageAngleParams) => {
-            const { setNodes, setConnections } = generationWriters(projectId);
-            if (!node.metadata?.content) return;
-            const generationConfig = { ...buildGenerationConfig(effectiveConfig, node, "image"), count: "1" };
-            if (!isAiConfigReady(generationConfig, generationConfig.model)) {
-                openConfigDialog(true);
-                return;
-            }
-            const childId = nanoid();
-            const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
-            const title = buildAngleLabel(params);
-            const prompt = buildAnglePrompt(params);
-            const generationMetadata = buildImageGenerationMetadata("edit", generationConfig, 1, [
-                { id: node.id, name: `${node.title || node.id}.png`, type: node.metadata.mimeType || "image/png", dataUrl: node.metadata.content, storageKey: node.metadata.storageKey },
-            ]);
-            setAngleNodeId(null);
-            setRunningNodeId(childId);
-            setNodes((prev) => [
-                ...prev,
-                {
-                    id: childId,
-                    type: CanvasNodeType.Image,
-                    title,
-                    position: { x: node.position.x + node.width + 96, y: node.position.y },
-                    width: imageConfig.width,
-                    height: imageConfig.height,
-                    metadata: { prompt, status: NODE_STATUS_LOADING, ...generationMetadata },
-                },
-            ]);
-            setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: node.id, toNodeId: childId }]);
-            setSelectedNodeIds(new Set([childId]));
-            setDialogNodeId(childId);
-            const controller = startGenerationRequest(childId, node.id, childId);
-            let terminalStatus: CanvasGenerationTerminalStatus = "completed";
-            try {
-                const image = await requestEdit(
-                    generationConfig,
-                    prompt,
-                    [{ id: node.id, name: `${node.title || node.id}.png`, type: node.metadata.mimeType || "image/png", dataUrl: node.metadata.content, storageKey: node.metadata.storageKey }],
-                    undefined,
-                    { signal: controller.signal },
-                ).then((items) => items[0]);
-                const uploaded = await uploadImage(image.dataUrl);
-                const size = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
-                setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt, ...generationMetadata } } : item)));
-            } catch (error) {
-                if (isGenerationCanceled(error)) return;
-                terminalStatus = "failed";
-                const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
-                setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails } } : item)));
-            } finally {
-                finishGenerationRequest(childId, controller, terminalStatus);
-                setRunningNodeId(null);
-            }
-        },
-        [effectiveConfig, finishGenerationRequest, openConfigDialog, startGenerationRequest, t],
     );
 
     const handleFontSizeChange = useCallback((nodeId: string, fontSize: number) => {
@@ -1904,105 +1555,6 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         },
         [effectiveConfig.canvasImageCount, effectiveConfig.count, effectiveConfig.imageModel, effectiveConfig.model, effectiveConfig.size, message, t],
     );
-
-    const insertAssistantImage = useCallback(
-        async (image: CanvasAssistantImage) => {
-            const storedImage = image.storageKey ? { url: image.dataUrl, storageKey: image.storageKey, width: 1, height: 1, bytes: 0, mimeType: "image/png" } : await uploadImage(image.dataUrl);
-            const meta = storedImage.width === 1 && storedImage.height === 1 ? await readImageMeta(storedImage.url) : storedImage;
-            const config = fitNodeSize(meta.width, meta.height);
-            const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
-            const id = `image-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-            const node: CanvasNodeData = {
-                id,
-                type: CanvasNodeType.Image,
-                title: image.prompt.slice(0, 32) || "Generated Image",
-                position: { x: center.x - config.width / 2, y: center.y - config.height / 2 },
-                width: config.width,
-                height: config.height,
-                metadata: { ...imageMetadata({ ...storedImage, width: meta.width, height: meta.height }), prompt: image.prompt },
-            };
-
-            setNodes((prev) => [...prev, node]);
-            setSelectedNodeIds(new Set([id]));
-            setSelectedConnectionId(null);
-            setDialogNodeId(id);
-        },
-        [screenToCanvas, size.height, size.width],
-    );
-
-    const insertAssistantText = useCallback(
-        (text: string, title?: string) => {
-            const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
-            const node = {
-                ...createCanvasNode(CanvasNodeType.Text, center, { content: text, status: NODE_STATUS_SUCCESS }),
-                title: title || text.slice(0, 32) || "Assistant Text",
-            };
-
-            setNodes((prev) => [...prev, node]);
-            setSelectedNodeIds(new Set([node.id]));
-            setSelectedConnectionId(null);
-        },
-        [screenToCanvas, size.height, size.width],
-    );
-
-    const handleAssetInsert = useCallback(
-        (payload: InsertAssetPayload) => {
-            if (payload.kind === "text") {
-                insertAssistantText(payload.content, payload.title);
-            } else if (payload.kind === "video") {
-                const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
-                const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
-                const id = `video-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-                const nextSize = fitNodeSize(payload.width || spec.width, payload.height || spec.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
-                setNodes((prev) => [
-                    ...prev,
-                    {
-                        id,
-                        type: CanvasNodeType.Video,
-                        title: payload.title,
-                        position: { x: center.x - nextSize.width / 2, y: center.y - nextSize.height / 2 },
-                        width: nextSize.width,
-                        height: nextSize.height,
-                        metadata: { content: payload.url, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: payload.width, naturalHeight: payload.height },
-                    },
-                ]);
-                setSelectedNodeIds(new Set([id]));
-            } else if (payload.kind === "audio") {
-                const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Audio];
-                const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
-                const id = `audio-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-                setNodes((prev) => [
-                    ...prev,
-                    {
-                        id,
-                        type: CanvasNodeType.Audio,
-                        title: payload.title,
-                        position: { x: center.x - spec.width / 2, y: center.y - spec.height / 2 },
-                        width: spec.width,
-                        height: spec.height,
-                        metadata: audioMetadata({ url: payload.url, storageKey: payload.storageKey || "", bytes: 0, mimeType: "audio/mpeg" }),
-                    },
-                ]);
-                setSelectedNodeIds(new Set([id]));
-            } else {
-                insertAssistantImage({ id: `asset-${Date.now()}`, prompt: payload.title, dataUrl: payload.dataUrl, storageKey: payload.storageKey });
-            }
-            setAssetPickerOpen(false);
-        },
-        [insertAssistantImage, insertAssistantText, screenToCanvas, size.height, size.width],
-    );
-
-    // Insert an asset chosen from "My Assets" after the project finishes loading (?assetId=...).
-    useEffect(() => {
-        if (!projectLoaded) return;
-        const assetId = searchParams.get("assetId");
-        if (!assetId || handledAssetIdRef.current === assetId) return;
-        const asset = useAssetStore.getState().assets.find((item) => item.id === assetId);
-        if (!asset) return;
-        handledAssetIdRef.current = assetId;
-        handleAssetInsert(assetToInsertPayload(asset));
-        navigate(`/canvas/${projectId}`, { replace: true });
-    }, [handleAssetInsert, navigate, projectId, projectLoaded, searchParams]);
 
     const canvasPerformance = useMemo(
         () =>
@@ -2238,7 +1790,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     onUndo={undoCanvas}
                     onRedo={redoCanvas}
                     projectId={projectId}
-                    onCancelTask={stopGenerationByRunningId}
+                    onCancelTask={stopRegisteredGeneration}
                     onFocusTask={focusNode}
                     onRetryTask={(originNodeId, taskId) => {
                         const node = nodesRef.current.find((item) => item.id === originNodeId);
@@ -2611,21 +2163,4 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             </section>
         </main>
     );
-}
-
-type AssetPayload = Omit<Asset, "id" | "createdAt" | "updatedAt">;
-
-// Archive media uploaded onto the canvas into My Assets, skipping files that are already stored.
-async function archiveCanvasUpload(file: File, asset: AssetPayload) {
-    const hash = await hashBlob(file);
-    const store = useAssetStore.getState();
-    if (hash && store.assets.some((item) => assetContentHash(item) === hash)) return;
-    store.addAsset({ ...asset, metadata: { ...(asset.metadata || {}), source: "canvas-upload", contentHash: hash } } as AssetPayload);
-}
-
-function assetToInsertPayload(asset: Asset): InsertAssetPayload {
-    if (asset.kind === "text") return { kind: "text", content: asset.data.content, title: asset.title };
-    if (asset.kind === "video") return { kind: "video", url: asset.data.url, storageKey: asset.data.storageKey, title: asset.title, width: asset.data.width, height: asset.data.height };
-    if (asset.kind === "audio") return { kind: "audio", url: asset.data.url, storageKey: asset.data.storageKey, title: asset.title };
-    return { kind: "image", dataUrl: asset.data.dataUrl, storageKey: asset.data.storageKey, title: asset.title };
 }

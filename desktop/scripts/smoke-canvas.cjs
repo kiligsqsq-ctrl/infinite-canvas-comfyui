@@ -21,6 +21,7 @@ async function run() {
             import { scanCanvasRecycle } from "@/services/canvas-recycle";
             import { extractVideoFrame, extractVideoAudio } from "@/services/video-frame";
             import { saveComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
+            import { storeGeneratedVideo } from "@/services/api/video";
             import { runComfyWorkflow } from "@/services/api/comfy-workflow";
             window.check = async () => {
                 const verify = (ok, msg) => { if (!ok) throw Error(msg); };
@@ -56,7 +57,16 @@ async function run() {
                 const video = await runComfyWorkflow({workflowId:preset.id, config:{baseUrl:location.origin,apiKey:""},capability:"video",prompt:"test",
                     onVideoOutput: ({playbackUrl}) => { frame = extractVideoFrame(playbackUrl, "start").then(() => performance.now()-start); }});
                 const ms = await frame;
-                const url = URL.createObjectURL(video);
+                const count = await media.length();
+                const invalid = new Blob([new Uint8Array(4096)], {type:"video/mp4"});
+                const rejected = await storeGeneratedVideo({blob:invalid}).then(()=>false, ()=>true);
+                verify(rejected && await media.length() === count, "invalid video persisted");
+                const truncated = video.slice(0, Math.floor(video.size * 0.65), "video/mp4");
+                const blocked = await storeGeneratedVideo({blob:truncated}).then(()=>false, ()=>true);
+                verify(blocked && await media.length() === count, "truncated H264 persisted");
+                const saved = await storeGeneratedVideo({blob:video.slice(0,video.size,"application/octet-stream")});
+                verify(saved.width && saved.height && saved.durationMs && saved.mimeType === "video/mp4", "decoded H264");
+                const url = saved.url;
                 const end = await extractVideoFrame(url, "end");
                 const mid = await extractVideoFrame(url, 1);
                 const audio = await extractVideoAudio(url, 2000);

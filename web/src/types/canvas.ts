@@ -77,6 +77,7 @@ export type CanvasNodeMetadata = {
     audioSpeed?: string;
     audioInstructions?: string;
     references?: string[];
+    editMask?: { storageKey: string };
     comfyVideoJob?: import("@/services/api/comfy-workflow").ComfyVideoJob;
     videoSource?: CanvasNodeMetadata["videoRetry"];
     videoRetry?: {

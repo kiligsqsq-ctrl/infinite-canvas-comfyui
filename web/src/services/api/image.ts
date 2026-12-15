@@ -95,7 +95,7 @@ type GeminiPayload = {
     promptFeedback?: { blockReason?: string };
 };
 type GeminiStreamState = { buffer: string; text: string; toolCalls: ResponseToolCall[]; error?: string };
-type RequestOptions = { signal?: AbortSignal; workflowUpdatedAt?: string };
+type RequestOptions = { signal?: AbortSignal; workflowUpdatedAt?: string; onCancelUnconfirmed?: (promptId: string) => void };
 
 const QUALITY_BASE: Record<string, number> = {
     low: 1024,
@@ -727,6 +727,7 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
                 capability: "image",
                 workflowId,
                 workflowUpdatedAt: options?.workflowUpdatedAt,
+                onCancelUnconfirmed: options?.onCancelUnconfirmed,
                 config: requestConfig,
                 prompt: withSystemPrompt(requestConfig, prompt),
                 images: [],
@@ -780,6 +781,7 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     const requestPrompt = buildImageReferencePromptText(prompt, references);
     const workflowId = resolveModelWorkflowId(config, config.model || config.imageModel);
     if (workflowId) {
+        if (mask) throw new Error("当前 ComfyUI 工作流未映射蒙版，已阻止无蒙版提交。请改用支持蒙版的图像编辑接口。");
         const quality = normalizeQuality(config.quality);
         const requestSize = resolveRequestSize(quality, config.size);
         const background = normalizeBackground(config.background);
@@ -799,6 +801,7 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
                 capability: "image",
                 workflowId,
                 workflowUpdatedAt: options?.workflowUpdatedAt,
+                onCancelUnconfirmed: options?.onCancelUnconfirmed,
                 config: requestConfig,
                 prompt: withSystemPrompt(requestConfig, requestPrompt),
                 images: refs,

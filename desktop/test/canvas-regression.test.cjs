@@ -130,9 +130,16 @@ test("reject unsupported reference counts and invalid seconds; preserve local MP
     assert.equal(videoApi.videoInputWarnings({...config, serviceType:"api"}, counts).length, 3);
 });
 test("error bodies do not replace an existing video", async () => {
-    for (const blob of [new Blob(), new Blob(["<html>forbidden</html>"]), new Blob(["{}"], {type:"application/json"})]) {
+    for (const blob of [new Blob(), new Blob(["!"],{type:"video/mp4"}), new Blob(["bad"],{type:"application/octet-stream"}), new Blob(["<html>forbidden</html>"]), new Blob(["{}"], {type:"application/json"})]) {
         await assert.rejects(videoApi.storeGeneratedVideo({blob}), /videoDownloadFailed/);
     }
+});
+
+test("a truncated MP4 cannot be stored even when its initial boxes are intact", async () => {
+    const ftyp = new Uint8Array([0,0,0,12,102,116,121,112,105,115,111,109]);
+    const mdat = new Uint8Array([0,0,16,0,109,100,97,116,1,2,3]);
+    const blob = new Blob([ftyp,mdat],{type:"video/mp4"});
+    await assert.rejects(videoApi.storeGeneratedVideo({blob}), /videoDownloadFailed/);
 });
 
 test("saving a failed delivery again completes only its own task; history can dismiss a failed transfer", async () => {
@@ -182,7 +189,7 @@ const mappingStubs = {
 };
 const mapper = loadSource("lib/canvas/comfy-workflow-mapping.ts", mappingStubs);
 mappingStubs["@/lib/canvas/comfy-workflow-mapping"] = mapper;
-const plan = loadSource("lib/canvas/comfy-reference-plan.ts", stubs);
+const plan = loadSource("lib/canvas/comfy-reference-plan.ts", mappingStubs);
 mappingStubs["@/lib/canvas/comfy-reference-plan"] = plan;
 const api = loadSource("services/api/comfy-workflow.ts", { ...mappingStubs, axios: {} });
 
@@ -326,7 +333,7 @@ test("asset index read failure never persists empty state over the original inde
             getItem:async () => {throw new Error("storage unavailable");},
             setItem:async (_,value) => writes.push(value),
         }},
-        "@/services/image-storage":{}, "@/services/file-storage":{},
+        "@/services/image-storage":{}, "@/services/file-storage":{}, "@/services/canvas-project-storage":{},
     });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(useAssetStore.getState().storageError,true);
@@ -418,4 +425,172 @@ test("edit history: rapid undo, redo branch and project reset keep independent s
     assert.equal(h.step("redo",restore),undefined);
     h.reset({n:9});
     assert.deepEqual(h.state(),{canUndo:false,canRedo:false});
+});
+
+test("first/last ports override loader IDs, including preprocessors and the actual submitted graph", () => {
+    const graph = {
+        1:{class_type:"LoadImage",inputs:{image:"last.png"}},
+        2:{class_type:"LoadImage",inputs:{image:"first.png"}},
+        3:{class_type:"ImageScale",inputs:{image:["2",0]}},
+        4:{class_type:"WanFirstLastFrameToVideo",inputs:{start_image:["3",0],end_image:["1",0],prompt:"old"}},
+        5:{class_type:"PreviewVideo",inputs:{video:["4",0]}},
+        6:{class_type:"LoadImage",inputs:{image:"junk.png"}},
+    };
+    const m = mapper.guessMapping(graph,"video");
+    assert.deepEqual(m.imageSlots.map(x=>x.nodeId),["2","1"]);
+    const branch = mapper.workflowBranch(graph,"5");
+    assert.ok(!branch[6]);
+    mapper.validateWorkflowMapping(branch,m,"video");
+    assert.throws(()=>mapper.validateWorkflowMapping(branch,{...m,imageSlots:[]}), /未映射/);
+    assert.throws(()=>mapper.validateWorkflowMapping(branch,{...m,imageSlots:[...m.imageSlots].reverse()}),/参考顺序/);
+    const {workflow,routes} = plan.planWorkflowReferences(branch,m,{image:1,video:0,audio:0});
+    assert.deepEqual(routes[0].ports,["#4.start_image"]);
+    assert.ok(!workflow[1] && !workflow[4].inputs.end_image);
+    workflow[4].inputs.prompt = "now";
+    const submit = () => mapper.validateSubmittedGraph(workflow,m,"video","now",[{loader:m.imageSlots[0],path:"new.png"}]);
+    assert.throws(submit,/素材/);
+    workflow[2].inputs.image = "new.png";
+    assert.equal(submit()[2].inputs.image,"new.png");
+    assert.equal(graph[2].inputs.image,"first.png");
+});
+
+test("two H3 passes cannot silently use independent prompts", () => {
+    const graph = {
+        7:{class_type:"MiniMaxH3AudioConditioningT8",inputs:{prompt:["92",0]}},
+        14:{class_type:"MiniMaxH3AudioConditioningT8",inputs:{prompt:"stale"}},
+        21:{class_type:"VHS_VideoCombine",inputs:{images:["14",0],audio:["7",1]}},
+        92:{class_type:"CR Prompt Text",inputs:{prompt:"old"}},
+    };
+    const m = mapper.guessMapping(graph,"video");
+    assert.match(mapper.diagnoseWorkflow(graph,m,"video").errors[0], /共用/);
+    delete graph[14].inputs.prompt;
+    assert.match(mapper.diagnoseWorkflow(graph,m,"video").errors[0], /提示词/);
+    graph[14].inputs.prompt = ["92",0];
+    assert.deepEqual(mapper.diagnoseWorkflow(graph,m,"video").errors,[]);
+});
+
+test("follow transformed first frame and primitive filename, or stop on ambiguous sources", () => {
+    const graph = {
+        1:{class_type:"LoadImage",inputs:{image:["8",0]}},
+        8:{class_type:"PrimitiveString",inputs:{value:"stale.png"}},
+        99:{class_type:"LoadImage",inputs:{image:"first.png"}},
+        3:{class_type:"MaskToImage",inputs:{mask:["99",1]}},
+        4:{class_type:"WanFirstLastFrameToVideo",inputs:{start_image:["3",0],end_image:["1",0],prompt:"old"}},
+        5:{class_type:"SaveVideo",inputs:{video:["4",0]}},
+    };
+    const mapping = mapper.guessMapping(graph,"video");
+    assert.deepEqual(mapping.imageSlots.map(s=>s.nodeId),["99","8"]);
+    mapper.validateWorkflowMapping(graph,mapping,"video");
+    assert.throws(()=>mapper.validateWorkflowMapping(graph,{...mapping,imageSlots:mapping.imageSlots.slice(0,1)}),/未映射/);
+    graph[1]={class_type:"LoadImageFromPath",inputs:{image_path:"stale.png"}};
+    const paths = mapper.guessMapping(graph,"video");
+    assert.deepEqual(paths.imageSlots[1],{nodeId:"1",inputName:"image_path"});
+    assert.throws(()=>mapper.validateWorkflowMapping(graph,{...paths,imageSlots:paths.imageSlots.slice(0,1)}),/未映射/);
+    graph[3].inputs.second_mask=["1",1];
+    assert.throws(()=>mapper.validateWorkflowMapping(graph,mapping),/唯一追踪/);
+});
+
+test("backup includes retry-only media and masks, never treats prompt text as a key", () => {
+    const {mapCanvasMedia,canvasMediaKeys,validateCanvasImport} = loadSource("lib/canvas/validate-canvas-import.ts");
+    const metadata={prompt:"image:unused",references:["image:src"],editMask:{storageKey:"image:mask"},videoRetry:{videos:[{storageKey:"video:v"}]}};
+    const project={title:"P",nodes:[{type:"image",id:"1",width:32,height:32,position:{x:0,y:0},metadata}],connections:[]};
+    const keys=canvasMediaKeys(project);
+    assert.deepEqual(keys,["image:src","image:mask","video:v"]);
+    const files=keys.map(storageKey=>({storageKey,path:storageKey,bytes:1}));
+    const zip=new Map(keys.map(k=>[k,new Blob(["1"])]));
+    const check=()=>validateCanvasImport({app:"infinite-canvas",version:3,projects:[{project,files}]},zip);
+    check();
+    zip.delete("image:src");
+    assert.throws(check,/image:src/);
+    files.shift();
+    assert.throws(check,/image:src/);
+    assert.deepEqual(mapCanvasMedia(metadata,k=>k+"2"),{prompt:"image:unused",references:["image:src2"],editMask:{storageKey:"image:mask2"},videoRetry:{videos:[{storageKey:"video:v2"}]}});
+});
+
+test("targeted cancellation verifies queue after HTTP success and never interrupts another job", async t => {
+    const calls = [];
+    let accepted = true;
+    let running = [[1,"mine"],[2,"other"]], pending = [];
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+        calls.push(url);
+        if (url.endsWith("/cancel")) return {ok:accepted};
+        if (url.endsWith("/queue") && init.method === "POST") {
+            assert.deepEqual(JSON.parse(init.body), {delete:["mine"]});
+            pending = [];
+        }
+        return {ok:true,json:async()=>({queue_running:running,queue_pending:pending})};
+    });
+    const cancel = () => api.cancelComfyPrompt("http://local",{},"mine");
+    assert.equal(await cancel(),false);
+    running = [[2,"other"]];
+    pending = [[1,"mine"]];
+    assert.equal(await cancel(),true);
+    assert.equal(calls.some(url=>url.includes("/interrupt")),false);
+    assert.equal(calls.filter(url=>url.endsWith("/queue")).length,4);
+    accepted = false;
+    assert.equal(await cancel(),false);
+});
+
+test("two asset windows merge independent changes and cannot overwrite a competing edit", async (t) => {
+    let raw = JSON.stringify({state:{assets:[{kind:"text",id:"old",title:"original"}]},version:0});
+    let sequence=0;
+    const open = ()=>loadSource("stores/use-asset-store.ts", {
+        zustand:require("../../web/node_modules/zustand"),
+        "zustand/middleware":require("../../web/node_modules/zustand/middleware"),
+        nanoid:{nanoid:()=>String(++sequence)},
+        "@/lib/localforage-storage":{primaryLocalForageStorage:{getItem:async()=>raw}},
+        "@/services/canvas-project-storage":{canvasTransaction:async (_,run)=>{
+            const read={result:raw};
+            run({abort:()=>{throw Error("conflict");},objectStore:()=>({get:()=>read,put:v=>{raw=v;}})});
+            read.onsuccess();
+        }},
+        "@/services/image-storage":{}, "@/services/file-storage":{},
+    }).useAssetStore;
+    const tick=()=>new Promise(resolve=>setImmediate(resolve));
+    const a=open(), b=open();
+    await tick();
+    a.getState().addAsset({kind:"text",title:"A"});
+    b.getState().addAsset({kind:"text",title:"B"});
+    await tick();
+    const titles=()=>JSON.parse(raw).state.assets.map(a=>a.title).sort();
+    assert.deepEqual(titles(),["A","B","original"]);
+    a.getState().updateAsset("old",{title:"keep"});
+    await tick();
+    b.getState().updateAsset("old",{title:"stale"});
+    await tick();
+    assert.deepEqual(titles(),["A","B","keep"]);
+    assert.equal(b.getState().storageError,true);
+});
+
+test("Comfy video validates literal picture tags against the submitted count", () => {
+    mapper.validatePictureReferences("<Picture 2> and <Picture 1>",2);
+    assert.throws(()=>mapper.validatePictureReferences("<picture 2>",1), /picture 2/);
+    assert.throws(()=>mapper.validatePictureReferences("<Picture 0>",2), /Picture 0/);
+});
+
+test("retry reads the stored mask, and a missing mask never becomes an unmasked edit", async () => {
+    const {resolveEditMask} = loadSource("lib/canvas/canvas-generation-helpers.ts",{
+        ...stubs, "@/lib/canvas/canvas-node-factory":{}, "@/services/file-storage":{},
+        "@/services/image-storage":{imageToDataUrl:async ({storageKey})=>storageKey==="image:mask"?"data:image/png;base64,mask":""},
+    });
+    const metadata={generationType:"edit",editMask:{storageKey:"image:mask"}};
+    assert.equal((await resolveEditMask(metadata)).dataUrl,"data:image/png;base64,mask");
+    assert.equal(await resolveEditMask({generationType:"generation"}),undefined);
+    await assert.rejects(resolveEditMask({...metadata,editMask:{storageKey:"image:missing"}}),/蒙版/);
+});
+
+test("task identity, not shared node identity, scopes cancellation", () => {
+    const tasks = loadSource("stores/use-generation-task-store.ts", {
+        zustand:require("../../web/node_modules/zustand"),
+        "zustand/middleware":require("../../web/node_modules/zustand/middleware"),
+        nanoid:{nanoid:()=>"test"},
+        "@/lib/localforage-storage":{localForageStorage:{getItem:()=>null,setItem:()=>{}}},
+    });
+    const stopped=[];
+    tasks.registerGenerationStop("A",()=>stopped.push("A"));
+    tasks.registerGenerationStop("B",()=>stopped.push("B"));
+    tasks.stopRegisteredGeneration("A");
+    tasks.forgetGenerationStop("A");
+    tasks.stopRegisteredGeneration("A");
+    assert.deepEqual(stopped,["A"]);
 });

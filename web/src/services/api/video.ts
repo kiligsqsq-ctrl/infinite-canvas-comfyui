@@ -205,7 +205,13 @@ export async function storeGeneratedVideo(result: VideoGenerationResult): Promis
     }
     if (!blob) throw new Error(apiText("noPlayableVideo"));
     await assertVideoBlob(blob);
-    return uploadMediaFile(blob, "video");
+    const marker = String.fromCharCode(...new Uint8Array(await blob.slice(0, 12).arrayBuffer()));
+    if (marker.slice(4, 8) === "ftyp") await checkMp4Bounds(blob);
+    if (!blob.type || /octet-stream/i.test(blob.type)) {
+        if (marker.slice(4, 8) === "ftyp") blob = blob.slice(0, blob.size, "video/mp4");
+        else if (marker.startsWith("\x1a\x45\xdf\xa3")) blob = blob.slice(0, blob.size, "video/webm");
+    }
+    return uploadMediaFile(blob, "video", true);
 }
 
 async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: string, references: ReferenceImage[], options?: RequestOptions): Promise<VideoGenerationTask> {
@@ -476,12 +482,40 @@ function statusMessage(status: number | undefined, fallback: string) {
     return status ? `${fallback}（${status}）` : fallback;
 }
 
+// Chromium may decode the first frame of a truncated fast-start MP4.
+// Check declared top-level lengths without buffering or decoding the entire file.
+async function checkMp4Bounds(blob: Blob) {
+    let offset = 0;
+    let buffer = new DataView(new ArrayBuffer(0));
+    let start = 0;
+    while (offset < blob.size) {
+        if (offset + 16 > start + buffer.byteLength) {
+            start = offset;
+            buffer = new DataView(await blob.slice(offset, offset + 65536).arrayBuffer());
+        }
+        const pos = offset - start;
+        if (buffer.byteLength - pos < 8) throw new Error(apiText("videoDownloadFailed"));
+        let size = buffer.getUint32(pos);
+        if (size === 0) return; // Box extends to EOF.
+        if (size === 1) {
+            if (buffer.byteLength - pos < 16) throw new Error(apiText("videoDownloadFailed"));
+            size = buffer.getUint32(pos + 8) * 4294967296 + buffer.getUint32(pos + 12);
+            if (size < 16) throw new Error(apiText("videoDownloadFailed"));
+        }
+        if (size < 8 || size > blob.size - offset) throw new Error(apiText("videoDownloadFailed"));
+        offset += size;
+    }
+}
+
 async function assertVideoBlob(blob: Blob) {
     const prefix = (await blob.slice(0, 96).text()).trimStart();
     if (!blob.size || /^(text\/|image\/|audio\/|application\/(?:xml|xhtml))/i.test(blob.type) || prefix.startsWith("<")) {
         throw new Error(apiText("videoDownloadFailed"));
     }
-    if (!blob.type.includes("json") && !/^[\[{]/.test(prefix)) return;
+    if (!blob.type.includes("json") && !/^[\[{]/.test(prefix)) {
+        if (blob.size < 12) throw new Error(apiText("videoDownloadFailed"));
+        return;
+    }
     let payload: { code?: number; msg?: string; error?: { message?: string } };
     try {
         payload = JSON.parse(await blob.text()) as { code?: number; msg?: string; error?: { message?: string } };

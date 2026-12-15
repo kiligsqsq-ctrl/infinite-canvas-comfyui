@@ -17,7 +17,7 @@ export async function readMediaStorageUsage() {
     return usage;
 }
 
-export async function uploadMediaFile(input: string | Blob, prefix = "file"): Promise<UploadedFile> {
+export async function uploadMediaFile(input: string | Blob, prefix = "file", verifySamples = false): Promise<UploadedFile> {
     let blob: Blob;
     if (typeof input === "string") {
         const response = await fetch(input);
@@ -28,11 +28,16 @@ export async function uploadMediaFile(input: string | Blob, prefix = "file"): Pr
         throw new Error("下载的媒体文件为空或格式不正确");
     }
     const storageKey = `${prefix}:${nanoid()}`;
-    await store.setItem(storageKey, blob);
     const url = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, url);
-    const meta = blob.type.startsWith("video/") ? await readVideoMeta(url) : blob.type.startsWith("audio/") ? await readAudioMeta(url) : {};
-    return { url, storageKey, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta };
+    try {
+        const meta = prefix === "video" || blob.type.startsWith("video/") ? await readVideoMeta(url, verifySamples) : blob.type.startsWith("audio/") ? await readAudioMeta(url) : {};
+        await store.setItem(storageKey, blob);
+        objectUrls.set(storageKey, url);
+        return { url, storageKey, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta };
+    } catch (error) {
+        URL.revokeObjectURL(url);
+        throw error;
+    }
 }
 
 export async function resolveMediaUrl(storageKey?: string, fallback = "") {
@@ -89,12 +94,42 @@ export function collectMediaStorageKeys(value: unknown, keys = new Set<string>()
     return keys;
 }
 
-function readVideoMeta(url: string) {
-    return new Promise<{ width: number; height: number; durationMs?: number }>((resolve) => {
+function readVideoMeta(url: string, verifySamples: boolean) {
+    return new Promise<{ width: number; height: number; durationMs?: number }>((resolve, reject) => {
         const video = document.createElement("video");
-        const done = () => resolve({ width: video.videoWidth || 1280, height: video.videoHeight || 720, durationMs: Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : undefined });
-        video.onloadedmetadata = done;
-        video.onerror = done;
+        const finish = (decoded: boolean) => {
+            clearTimeout(timer);
+            video.onloadeddata = video.onseeked = video.onerror = null;
+            const { videoWidth: width, videoHeight: height, duration } = video;
+            video.removeAttribute("src");
+            video.load();
+            if (!decoded || !width || !height || !(duration > 0)) {
+                reject(new Error("视频无法解码或文件已损坏，未保存。请检查视频编码或重新下载。"));
+                return;
+            }
+            resolve({ width, height, durationMs: Number.isFinite(duration) ? Math.round(duration * 1000) : undefined });
+        };
+        const timer = setTimeout(() => finish(false), 15000);
+        video.muted = true;
+        video.preload = "auto";
+        // Sample the middle and tail as well, without delaying playback of the remote preview.
+        video.onloadeddata = () => {
+            video.onloadeddata = null;
+            const { duration } = video;
+            if (!verifySamples || !Number.isFinite(duration) || duration < 0.1) return finish(true);
+            const samples = [duration / 2, duration - Math.min(0.05, duration / 4)];
+            const next = () => {
+                const target = samples.shift();
+                if (target === undefined) return finish(true);
+                video.onseeked = () => {
+                    if (video.readyState < 2 || Math.abs(video.currentTime - target) > 0.1) return finish(false);
+                    next();
+                };
+                video.currentTime = target;
+            };
+            next();
+        };
+        video.onerror = () => finish(false);
         video.src = url;
     });
 }

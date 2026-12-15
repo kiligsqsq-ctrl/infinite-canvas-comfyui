@@ -13,12 +13,12 @@ import { nanoid } from "nanoid";
 import { fitNodeSize, nodeSizeFromRatio } from "@/lib/canvas/canvas-node-size";
 import { App } from "antd";
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
-import { buildNodeGenerationContext, buildNodeResponseMessages, equalGenerationReferences, hydrateNodeGenerationContext, shouldIncludeAllVideoReferences, type NodeGenerationContext } from "@/components/canvas/canvas-node-generation";
+import { buildNodeGenerationInputs, buildNodeGenerationContext, buildNodeResponseMessages, equalGenerationReferences, hydrateNodeGenerationContext, shouldIncludeAllVideoReferences, type NodeGenerationContext } from "@/components/canvas/canvas-node-generation";
 import { type CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
 import { forgetGenerationStop, registerGenerationStop, stopRegisteredGeneration, useGenerationTaskStore } from "@/stores/use-generation-task-store";
 import { buildCanvasGenerationPreview, canvasWorkflowRevision, type CanvasGenerationPreviewData } from "@/lib/canvas/canvas-generation-preview";
 import { audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, imageMetadata } from "@/lib/canvas/canvas-node-factory";
-import { buildGenerationConfig, findRetrySourceNode, generationReferenceUrls, getGenerationCount, isGenerationCanceled, resolveMetadataReferences, sourceNodeReferenceImages } from "@/lib/canvas/canvas-generation-helpers";
+import { buildGenerationConfig, findRetrySourceNode, generationReferenceUrls, getGenerationCount, isGenerationCanceled, resolveEditMask, resolveMetadataReferences, sourceNodeReferenceImages } from "@/lib/canvas/canvas-generation-helpers";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
 import { CanvasNodeType, type CanvasNodeData, type CanvasNodeImage } from "@/types/canvas";
 import type { Dispatch, SetStateAction } from "react";
@@ -95,7 +95,10 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
             generationTaskIdsRef.current.set(controller, taskId);
             registerGenerationStop(taskId, () => {
                 const ids = new Set(Array.from(generationRequestsRef.current.values()).filter((r) => r.controller === controller).map((r) => r.targetNodeId));
+                const others = activeGenerationIds(projectId, useGenerationTaskStore.getState().tasks.filter(task => task.id !== taskId));
+                for (const id of ids) if (others.has(id)) ids.delete(id);
                 controller.abort();
+                if (!others.has(runningId)) setRunningNodeId(current => current === runningId ? null : current);
                 deliverVideoNodes(projectId, (items) => items.map((node) => ids.has(node.id) && node.metadata?.status === NODE_STATUS_LOADING
                     ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_IDLE, images: node.metadata.images?.map((image) => image.status === NODE_STATUS_LOADING ? { ...image, status: NODE_STATUS_ERROR, errorDetails: t("common.requestCanceled") } : image) } } : node));
             });
@@ -133,31 +136,20 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
     const stopGenerationByRunningId = useCallback((runningId: string) => {
         const remote = useGenerationTaskStore.getState().tasks.filter((task) => task.projectId === projectId && (task.runningNodeId === runningId || task.resultNodeId === runningId) && (task.status === "queued" || task.status === "running"));
         for (const task of remote) stopRegisteredGeneration(task.id);
-        const affectedNodeIds = new Set<string>();
-        const affectedControllers = new Set<AbortController>();
-        generationRequestsRef.current.forEach((request) => {
-            if (request.runningNodeId !== runningId) return;
-            request.controller.abort();
-            affectedControllers.add(request.controller);
-            generationRequestsRef.current.delete(request.targetNodeId);
-            affectedNodeIds.add(request.targetNodeId);
-            affectedNodeIds.add(request.originNodeId);
-        });
-        affectedControllers.forEach((controller) => {
-            const taskId = generationTaskIdsRef.current.get(controller);
-            if (taskId) { setGenerationTaskStatus(taskId, "canceled"); forgetGenerationStop(taskId); }
-            generationTaskIdsRef.current.delete(controller);
-        });
-        setRunningNodeId((current) => (current === runningId ? null : current));
-        if (!affectedNodeIds.size) return;
-        setNodes((prev) =>
-            prev.map((node) =>
-                affectedNodeIds.has(node.id) && node.metadata?.status === NODE_STATUS_LOADING
-                    ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_IDLE, errorDetails: undefined, images: node.metadata.images?.map((image) => (image.status === NODE_STATUS_LOADING ? { ...image, status: NODE_STATUS_ERROR, errorDetails: t("common.requestCanceled") } : image)) } }
-                    : node,
-            ),
-        );
-    }, [projectId, setGenerationTaskStatus, t]);
+    }, [projectId]);
+
+    const requestOptions = useCallback((controller: AbortController, workflowUpdatedAt?: string) => {
+        // Capture before an async cancel returns, even if the original canvas has since closed.
+        const taskId = generationTaskIdsRef.current.get(controller);
+        return {
+            signal: controller.signal,
+            workflowUpdatedAt,
+            onCancelUnconfirmed: () => {
+                if (taskId) useGenerationTaskStore.getState().setTaskStatus(taskId, "unconfirmed");
+                message.warning(t("canvas.videoCancelUnconfirmed"));
+            },
+        };
+    }, [message, t]);
 
     const confirmStopGeneration = useCallback(
         (nodeId: string) => {
@@ -189,6 +181,28 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
             else if (task.status === "failed") notifyGeneration(t("canvas.projectPage.generationFailed"), task.title);
         });
     }, [generationTasks, projectId, t]);
+
+    const handlePreviewGeneration = useCallback(
+        async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => {
+            const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
+            const generationConfig = buildGenerationConfig(effectiveConfig, sourceNode, mode);
+            if (!isAiConfigReady(generationConfig, generationConfig.model)) {
+                openConfigDialog(true);
+                return;
+            }
+            try {
+                const sequence = ++previewSequence.current;
+                const request = { nodeId, mode, prompt };
+                const preview = await buildCanvasGenerationPreview({ ...request, nodes: nodesRef.current, connections: connectionsRef.current, config: effectiveConfig });
+                if (sequence !== previewSequence.current) return;
+                setGenerationPreviewRequest(request);
+                setGenerationPreview(preview);
+            } catch (error) {
+                message.error(error instanceof Error ? error.message : t("canvas.generationPreview.failed"));
+            }
+        },
+        [effectiveConfig, isAiConfigReady, message, openConfigDialog, t],
+    );
 
     const handleGenerateNode = useCallback(
         async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string, confirmedReferences?: NodeGenerationContext, workflowRevision?: string) => {
@@ -228,8 +242,8 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                             : [],
                     );
                     const image = refs.length
-                        ? await requestEdit({ ...generationConfig, count: "1" }, fullPrompt, refs, undefined, { signal: controller.signal }).then((items) => items[0])
-                        : await requestGeneration({ ...generationConfig, count: "1" }, fullPrompt, { signal: controller.signal }).then((items) => items[0]);
+                        ? await requestEdit({ ...generationConfig, count: "1" }, fullPrompt, refs, undefined, requestOptions(controller)).then((items) => items[0])
+                        : await requestGeneration({ ...generationConfig, count: "1" }, fullPrompt, requestOptions(controller)).then((items) => items[0]);
                     const uploaded = await uploadImage(image.dataUrl);
                     setNodes((prev) =>
                         prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), prompt: scene, model: generationConfig.model, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)),
@@ -244,10 +258,19 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                     }
                 } finally {
                     finishGenerationRequest(nodeId, controller, terminalStatus);
+                    setRunningNodeId(current => current === nodeId ? null : current);
                 }
                 return;
             }
 
+            if (mode === "video" && !confirmedReferences && resolveModelWorkflowId(generationConfig, generationConfig.model)) {
+                // Numeric tags are positional; preview the current sources before accepting them.
+                const inputs = buildNodeGenerationInputs(nodeId, nodesRef.current, connectionsRef.current);
+                if ([prompt, ...inputs.map(input => input.text)].some(value => /<Picture\s+\d+>/i.test(value || ""))) {
+                    await handlePreviewGeneration(nodeId, mode, prompt);
+                    return;
+                }
+            }
             setRunningNodeId(nodeId);
             const runController = startGenerationRequest(nodeId, nodeId, nodeId);
             const sourceTextContent = sourceNode?.type === CanvasNodeType.Text ? sourceNode.metadata?.content?.trim() || "" : "";
@@ -359,7 +382,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                                             width: rootNode.width,
                                             height: rootNode.height,
                                             title: rootNode.title,
-                                            metadata: { ...node.metadata, ...rootNode.metadata, errorDetails: undefined },
+                                            metadata: { ...node.metadata, ...rootNode.metadata, editMask: undefined, errorDetails: undefined },
                                         }
                                       : isImageNode
                                         ? {
@@ -391,8 +414,8 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                         imageIds.map(async (imageId) => {
                             try {
                                 const image = referenceImages.length
-                                    ? await requestEdit({ ...generationConfig, count: "1" }, effectivePrompt, referenceImages, undefined, { signal: controller.signal, workflowUpdatedAt: preset?.updatedAt }).then((items) => items[0])
-                                    : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, { signal: controller.signal, workflowUpdatedAt: preset?.updatedAt }).then((items) => items[0]);
+                                    ? await requestEdit({ ...generationConfig, count: "1" }, effectivePrompt, referenceImages, undefined, requestOptions(controller, preset?.updatedAt)).then((items) => items[0])
+                                    : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, requestOptions(controller, preset?.updatedAt)).then((items) => items[0]);
                                 const uploaded = await uploadImage(image.dataUrl);
                                 const imageSize = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
                                 const item: CanvasNodeImage = { id: imageId, status: NODE_STATUS_SUCCESS, content: uploaded.url, storageKey: uploaded.storageKey, naturalWidth: uploaded.width, naturalHeight: uploaded.height, bytes: uploaded.bytes, mimeType: uploaded.mimeType };
@@ -525,10 +548,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                             signal: controller.signal,
                             workflowUpdatedAt: preset?.updatedAt,
                             onVideoOutput: delivery.onVideoOutput,
-                            onCancelUnconfirmed: () => {
-                                if (taskId) useGenerationTaskStore.getState().setTaskStatus(taskId, "unconfirmed");
-                                message.warning(t("canvas.videoCancelUnconfirmed"));
-                            },
+                            onCancelUnconfirmed: requestOptions(controller).onCancelUnconfirmed,
                             onVideoJob: (job) => {
                                 if (taskId) useGenerationTaskStore.getState().setTaskOutput(taskId, videoId, job.promptId);
                                 deliverVideoNodes(projectId, (prev) => prev.map((node) => node.id === videoId && node.metadata?.videoRetry?.deliveryId === deliveryId
@@ -574,7 +594,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                     if (!isEmptyAudioNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: audioId }]);
                     const controller = startGenerationRequest(audioId, nodeId, nodeId, runController);
                     try {
-                        const audio = await storeGeneratedAudio(await requestAudioGeneration(generationConfig, effectivePrompt, { signal: controller.signal, workflowUpdatedAt: preset?.updatedAt }), generationConfig.audioFormat);
+                        const audio = await storeGeneratedAudio(await requestAudioGeneration(generationConfig, effectivePrompt, requestOptions(controller, preset?.updatedAt)), generationConfig.audioFormat);
                         setNodes((prev) => prev.map((node) => (node.id === audioId ? { ...node, metadata: { ...node.metadata, ...audioMetadata(audio), prompt: effectivePrompt, ...buildAudioGenerationMetadata(generationConfig) } } : node)));
                     } finally {
                         if (audioId !== nodeId) finishGenerationRequest(audioId, controller);
@@ -622,7 +642,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                                 if (isConfigNode) return;
                                 setNodes((prev) => prev.map((node) => (node.id === targetNodeId ? { ...node, type: CanvasNodeType.Text, metadata: { ...node.metadata, content: text, status: NODE_STATUS_LOADING } } : node)));
                             },
-                            { signal: controller.signal },
+                            requestOptions(controller),
                         )
                             .then((answer) => ({ nodeId: targetNodeId, content: answer || localStreamed }))
                             .finally(() => {
@@ -661,33 +681,11 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                 setRunningNodeId(null);
             }
         },
-        [effectiveConfig, finishGenerationController, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, projectId, startGenerationRequest, t],
+        [effectiveConfig, handlePreviewGeneration, finishGenerationController, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, projectId, requestOptions, startGenerationRequest, t],
     );
     useEffect(() => {
         generateNodeRef.current = handleGenerateNode;
     }, [handleGenerateNode]);
-
-    const handlePreviewGeneration = useCallback(
-        async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => {
-            const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
-            const generationConfig = buildGenerationConfig(effectiveConfig, sourceNode, mode);
-            if (!isAiConfigReady(generationConfig, generationConfig.model)) {
-                openConfigDialog(true);
-                return;
-            }
-            try {
-                const sequence = ++previewSequence.current;
-                const request = { nodeId, mode, prompt };
-                const preview = await buildCanvasGenerationPreview({ ...request, nodes: nodesRef.current, connections: connectionsRef.current, config: effectiveConfig });
-                if (sequence !== previewSequence.current) return;
-                setGenerationPreviewRequest(request);
-                setGenerationPreview(preview);
-            } catch (error) {
-                message.error(error instanceof Error ? error.message : t("canvas.generationPreview.failed"));
-            }
-        },
-        [effectiveConfig, isAiConfigReady, message, openConfigDialog, t],
-    );
 
     const handleRetryNode = useCallback(
         async (node: CanvasNodeData, imageId?: string) => {
@@ -763,7 +761,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                             streamed = text;
                             setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: text, status: NODE_STATUS_LOADING } } : item)));
                         },
-                        { signal: controller.signal },
+                        requestOptions(controller),
                     );
                     setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: answer || streamed, prompt, status: NODE_STATUS_SUCCESS } } : item)));
                     return;
@@ -785,10 +783,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                             workflowUpdatedAt: videoRetry.workflowUpdatedAt,
                             signal: controller.signal,
                             onVideoOutput: delivery.onVideoOutput,
-                            onCancelUnconfirmed: () => {
-                                if (taskId) useGenerationTaskStore.getState().setTaskStatus(taskId, "unconfirmed");
-                                message.warning(t("canvas.videoCancelUnconfirmed"));
-                            },
+                            onCancelUnconfirmed: requestOptions(controller).onCancelUnconfirmed,
                             onVideoJob: (job) => {
                                 if (taskId) useGenerationTaskStore.getState().setTaskOutput(taskId, node.id, job.promptId);
                                 setNodes((prev) => prev.map((item) => item.id === node.id && item.metadata?.videoRetry?.deliveryId === deliveryId
@@ -806,14 +801,16 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                     return;
                 }
                 if (node.type === CanvasNodeType.Audio) {
-                    const audio = await storeGeneratedAudio(await requestAudioGeneration(generationConfig, prompt, { signal: controller.signal }), generationConfig.audioFormat);
+                    const audio = await storeGeneratedAudio(await requestAudioGeneration(generationConfig, prompt, requestOptions(controller)), generationConfig.audioFormat);
                     setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, ...audioMetadata(audio), prompt, ...buildAudioGenerationMetadata(generationConfig) } } : item)));
                     return;
                 }
 
+                const mask = await resolveEditMask(savedImageMetadata);
+                controller.signal.throwIfAborted();
                 const image = useReferenceImages
-                    ? await requestEdit(generationConfig, prompt, retryImages, undefined, { signal: controller.signal }).then((items) => items[0])
-                    : await requestGeneration(generationConfig, prompt, { signal: controller.signal }).then((items) => items[0]);
+                    ? await requestEdit(generationConfig, prompt, retryImages, mask, requestOptions(controller)).then((items) => items[0])
+                    : await requestGeneration(generationConfig, prompt, requestOptions(controller)).then((items) => items[0]);
                 const uploadedImage = await uploadImage(image.dataUrl);
                 const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
                 const retryImage: CanvasNodeImage = {
@@ -875,7 +872,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                 setRunningNodeId(null);
             }
         },
-        [effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, projectId, startGenerationRequest, t],
+        [effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, projectId, requestOptions, startGenerationRequest, t],
     );
 
     function closePreview() {
@@ -891,7 +888,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
 
     return {
         runningNodeId, setRunningNodeId, activeVideoIds, startGenerationRequest, finishGenerationRequest, generateNodeRef,
-        stopGenerationByRunningId, confirmStopGeneration, handleGenerateNode, handlePreviewGeneration, handleRetryNode,
+        requestOptions, confirmStopGeneration, handleGenerateNode, handlePreviewGeneration, handleRetryNode,
         generationPreview, closePreview, confirmPreview,
     };
 }
