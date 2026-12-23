@@ -10,8 +10,14 @@ import "@/i18n";
 import { initAnalytics } from "@/lib/analytics";
 import { installDesktopNetworkBridge } from "@/lib/desktop-runtime";
 import { router } from "@/router";
+import { releaseIdleMedia } from "@/services/media-url-cache";
+import { useAssetStore } from "@/stores/use-asset-store";
 
 installDesktopNetworkBridge();
+window.setInterval(() => {
+    const { hydrated, assets } = useAssetStore.getState();
+    if (hydrated) releaseIdleMedia(assets);
+}, 30_000);
 initAnalytics();
 
 document.body.style.fontFamily = '"SF Pro Display","SF Pro Text","PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif';

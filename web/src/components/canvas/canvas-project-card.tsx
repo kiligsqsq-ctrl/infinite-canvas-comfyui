@@ -5,6 +5,8 @@ import { App, Button, Input } from "antd";
 import { useTranslation } from "react-i18next";
 
 import { resolveImageUrl } from "@/services/image-storage";
+import { resolveMediaUrl } from "@/services/file-storage";
+import { retainMedia } from "@/services/media-url-cache";
 import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { useCanvasUiStore } from "@/stores/canvas/use-canvas-ui-store";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
@@ -33,39 +35,30 @@ export function CanvasProjectCard({ project }: { project: CanvasProject }) {
     };
 
     const imageNode = project.nodes.find((node) => node.type === "image" && (node.metadata?.content || node.metadata?.storageKey));
-    const videoNode = project.nodes.find((node) => node.type === "video" && node.metadata?.content);
+    const videoNode = project.nodes.find((node) => node.type === "video" && (node.metadata?.storageKey || node.metadata?.content));
+    const preview = imageNode ?? videoNode;
     const [cover, setCover] = useState("");
+    useEffect(() => retainMedia(() => cover), [cover]);
 
     useEffect(() => {
         let active = true;
-        const content = imageNode?.metadata?.content || "";
-        if (!imageNode) {
-            setCover("");
-            return () => {
-                active = false;
-            };
-        }
-        if (content.startsWith("data:") || content.startsWith("blob:")) {
-            setCover(content);
-            return () => {
-                active = false;
-            };
-        }
-        void resolveImageUrl(imageNode.metadata?.storageKey, content).then((url) => {
+        setCover("");
+        const resolve = imageNode ? resolveImageUrl : resolveMediaUrl;
+        void resolve(preview?.metadata?.storageKey, preview?.metadata?.content).then((url) => {
             if (active) setCover(url);
         });
         return () => {
             active = false;
         };
-    }, [imageNode?.id, imageNode?.metadata?.content, imageNode?.metadata?.storageKey]);
+    }, [imageNode?.id, preview?.id, preview?.metadata?.content, preview?.metadata?.storageKey]);
 
     return (
         <article className="group flex min-h-44 cursor-pointer flex-col justify-between overflow-hidden rounded-2xl bg-[#f1eee8] p-5 transition hover:bg-[#ebe6dc] dark:bg-white/5 dark:hover:bg-white/10" onClick={() => !editing && open()}>
             <div className="-mx-5 -mt-5 mb-4 h-36 overflow-hidden bg-stone-200/60 dark:bg-white/5">
-                {cover ? (
+                {cover && imageNode ? (
                     <img src={cover} alt="" className="h-full w-full object-cover" />
-                ) : videoNode?.metadata?.content ? (
-                    <video src={videoNode.metadata.content} muted playsInline preload="metadata" className="h-full w-full object-cover" />
+                ) : cover && videoNode ? (
+                    <video src={cover} muted playsInline preload="metadata" className="h-full w-full object-cover" />
                 ) : (
                     <div className="flex h-full items-center justify-center text-stone-400 dark:text-stone-500">
                         <ImageIcon className="size-8" />

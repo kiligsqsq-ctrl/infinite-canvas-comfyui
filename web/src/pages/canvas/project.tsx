@@ -4,11 +4,12 @@ import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Group, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 import { useTranslation } from "react-i18next";
-import { clearFailedVideoDelivery, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
+import { clearFailedVideoDelivery, hasPendingCanvasWork, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
 import { restoreVideoVersion } from "@/lib/canvas/video-node-result";
 import { defaultConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { uploadImage } from "@/services/image-storage";
 import { uploadMediaFile } from "@/services/file-storage";
+import { retainMedia } from "@/services/media-url-cache";
 import { nanoid } from "nanoid";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -61,7 +62,7 @@ import { CanvasTopBar } from "@/components/canvas/canvas-top-bar";
 import { ConnectionCreateMenu, NodeCreateMenu, type CanvasUploadKind, type PendingConnectionCreate } from "@/components/canvas/canvas-create-menus";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type CanvasNodeHistoryItem, type CanvasNodeTypeId, type ConnectionHandle, type Position, type SelectionBox } from "@/types/canvas";
 import { useCanvasDocument } from "./hooks/use-canvas-document";
-import { activeGenerationIds, useCanvasGeneration } from "./hooks/use-canvas-generation";
+import { useCanvasGeneration } from "./hooks/use-canvas-generation";
 import { useCanvasAssets, archiveCanvasUpload } from "./hooks/use-canvas-assets";
 import { useCanvasImageEdits } from "./hooks/use-canvas-image-edits";
 import { useCanvasKeyboard } from "./hooks/use-canvas-keyboard";
@@ -114,6 +115,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const relinkTargetRef = useRef<MissingCanvasMedia | null>(null);
     const uploadTargetRef = useRef<{ position?: Position; kind?: CanvasUploadKind } | null>(null);
     const clipboardRef = useRef<CanvasClipboard | null>(null);
+    useEffect(() => retainMedia(() => clipboardRef.current), []);
     const rafRef = useRef<number | null>(null);
     const nodeDraggingRef = useRef(false);
     const dragRef = useRef<ReturnType<typeof startNodeDrag> | null>(null);
@@ -451,6 +453,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const deleteNodes = useCallback(
         (ids: Set<string>) => {
             if (!ids.size) return;
+            if (hasPendingCanvasWork(projectId, ids)) return void message.warning(t("canvas.deleteBusy"));
             const allIds = new Set(ids);
             setNodes((prev) => {
                 const next = prev.filter((node) => !allIds.has(node.id) || node.metadata?.locked);
@@ -476,7 +479,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             setRunningNodeId((current) => (current && allIds.has(current) ? null : current));
             setContextMenu((current) => (current?.type === "node" && allIds.has(current.nodeId) ? null : current));
         },
-        [],
+        [projectId, message, t],
     );
 
     const deleteConnection = useCallback((connectionId: string) => {
@@ -748,23 +751,23 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     }, []);
 
     const restoreHistoryItem = useCallback(
-        (item: CanvasNodeHistoryItem) => {
+        (item: CanvasNodeHistoryItem, content: string) => {
             if (!historyNodeId) return;
-            if (useVideoDeliveries.getState()[videoDeliveryKey(projectId, historyNodeId)]?.status === "saving" || activeGenerationIds(projectId).has(historyNodeId)) return;
+            if (hasPendingCanvasWork(projectId, new Set([historyNodeId]))) return;
             clearFailedVideoDelivery(projectId, historyNodeId);
             setNodes((prev) =>
                 prev.map((node) => {
                     if (node.id !== historyNodeId) return node;
                     if (node.type === CanvasNodeType.Video) {
-                        if (!item.content || node.metadata?.status === NODE_STATUS_LOADING) return node;
-                        return restoreVideoVersion(node, item);
+                        if (!content || node.metadata?.status === NODE_STATUS_LOADING) return node;
+                        return restoreVideoVersion(node, item, content);
                     }
                     const current = node.metadata?.content;
                     return {
                         ...node,
                         metadata: {
                             ...node.metadata,
-                            content: item.content,
+                            content,
                             storageKey: item.storageKey,
                             mimeType: item.mimeType,
                             history: [
@@ -785,9 +788,10 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     }, [createProject, navigate, t]);
 
     const deleteCurrentProject = useCallback(() => {
+        if (hasPendingCanvasWork(projectId)) return void message.warning(t("canvas.deleteBusy"));
         deleteProjects([projectId]);
         navigate("/canvas");
-    }, [deleteProjects, navigate, projectId]);
+    }, [deleteProjects, navigate, projectId, message, t]);
 
     const exportCurrentProject = useCallback(async () => {
         const project = useCanvasStore.getState().projects.find((item) => item.id === projectId);

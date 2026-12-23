@@ -55,9 +55,8 @@ export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
             const content = node.metadata?.content;
             if ((node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) && (node.metadata?.storageKey || node.metadata?.history?.length)) {
                 const resolved = node.metadata.storageKey ? await resolveMediaUrl(node.metadata.storageKey, "") : node.metadata.content;
-                const history = node.metadata.history && await Promise.all(node.metadata.history.map(async (item) =>
-                    item.storageKey ? { ...item, content: await resolveMediaUrl(item.storageKey, "") } : item));
-                return { ...node, metadata: { ...node.metadata, content: resolved, missingMedia: !resolved, history } };
+                // Resolve historical versions only when their preview is opened.
+                return { ...node, metadata: { ...node.metadata, content: resolved, missingMedia: !resolved } };
             }
             if (node.type !== CanvasNodeType.Image) return node;
             const images = await Promise.all((node.metadata?.images || []).map(async (image) => {

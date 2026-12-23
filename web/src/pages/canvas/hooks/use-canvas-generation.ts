@@ -4,7 +4,7 @@ import { requestEdit, requestGeneration, requestImageQuestion } from "@/services
 import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
 import { isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
 import { requestVideoGeneration, storeGeneratedVideo, videoInputWarnings } from "@/services/api/video";
-import { applyDeliveredVideo, createVideoDelivery, deliverVideoNodes, generationWriters, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
+import { applyDeliveredVideo, createVideoDelivery, deliverVideoNodes, generationWriters, hasPendingCanvasWork, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
 import { beginVideoNode, writesVideoInPlace } from "@/lib/canvas/video-node-result";
 import { resolveModelWorkflowId, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
@@ -15,7 +15,7 @@ import { App } from "antd";
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
 import { buildNodeGenerationInputs, buildNodeGenerationContext, buildNodeResponseMessages, equalGenerationReferences, hydrateNodeGenerationContext, shouldIncludeAllVideoReferences, type NodeGenerationContext } from "@/components/canvas/canvas-node-generation";
 import { type CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
-import { forgetGenerationStop, registerGenerationStop, stopRegisteredGeneration, useGenerationTaskStore } from "@/stores/use-generation-task-store";
+import { forgetGenerationStop, preserveVideoJob, registerGenerationStop, stopRegisteredGeneration, useGenerationTaskStore } from "@/stores/use-generation-task-store";
 import { buildCanvasGenerationPreview, canvasWorkflowRevision, type CanvasGenerationPreviewData } from "@/lib/canvas/canvas-generation-preview";
 import { audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, imageMetadata } from "@/lib/canvas/canvas-node-factory";
 import { buildGenerationConfig, findRetrySourceNode, generationReferenceUrls, getGenerationCount, isGenerationCanceled, resolveEditMask, resolveMetadataReferences, sourceNodeReferenceImages } from "@/lib/canvas/canvas-generation-helpers";
@@ -170,11 +170,11 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
     const activeVideoIds = useMemo(() => activeGenerationIds(projectId, generationTasks), [generationTasks, projectId]);
     const generationTasksRef = useRef(generationTasks);
     useEffect(() => {
-        const previous = generationTasksRef.current;
+        const previous = new Map(generationTasksRef.current.map(task => [task.id, task]));
         generationTasksRef.current = generationTasks;
         generationTasks.forEach((task) => {
             if (task.projectId !== projectId) return;
-            const before = previous.find((item) => item.id === task.id);
+            const before = previous.get(task.id);
             const wasActive = before && (before.status === "queued" || before.status === "running");
             if (!wasActive) return;
             if (task.status === "completed") notifyGeneration(t("canvas.generationComplete"), task.title);
@@ -209,7 +209,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
             const { setNodes, setConnections } = generationWriters(projectId);
             const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
             if (!sourceNode) return;
-            if (mode === "video" && (activeGenerationIds(projectId).has(nodeId) || useVideoDeliveries.getState()[videoDeliveryKey(projectId, nodeId)]?.status === "saving")) {
+            if (mode === "video" && hasPendingCanvasWork(projectId, new Set([nodeId]))) {
                 message.warning(t("canvas.videoBusy"));
                 return;
             }
@@ -303,8 +303,19 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                         throw new Error(t("canvas.videoMediaRequired"));
                     }
                 }
-                if (selectedContext.referenceVideos.some((video) => useVideoDeliveries.getState()[videoDeliveryKey(projectId, video.id)])) {
+                const tasks = useGenerationTaskStore.getState().tasks;
+                const active = activeGenerationIds(projectId, tasks);
+                if ([...selectedContext.referenceImages, ...selectedContext.referenceVideos, ...selectedContext.referenceAudios].some(ref =>
+                    (ref.id !== nodeId && active.has(ref.id)) || useVideoDeliveries.getState()[videoDeliveryKey(projectId, ref.id)])) {
                     throw new Error(t("canvas.videoNotSaved"));
+                }
+                for (const ref of selectedContext.referenceVideos) {
+                    const upstream = nodesRef.current.find(node => node.id === ref.id);
+                    const job = upstream?.metadata?.comfyVideoJob;
+                    if (job && tasks.some(task => task.projectId === projectId && task.resultNodeId === ref.id &&
+                        task.backendId === job.promptId && task.status === "unconfirmed")) {
+                        throw new Error(t("canvas.referenceNotReady", { title: upstream.title || ref.id }));
+                    }
                 }
                 // ComfyUI can upload the original stored Blob directly.
                 generationContext = mode === "video" && resolveModelWorkflowId(generationConfig, generationConfig.model) ? selectedContext : await hydrateNodeGenerationContext(selectedContext);
@@ -482,6 +493,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                     if (runController.signal.aborted) return;
                     const spec = nodeSizeFromRatio(generationConfig.size, NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
                     const inPlace = writesVideoInPlace(sourceNode);
+                    if (inPlace) preserveVideoJob(projectId, sourceNode);
                     const videoId = inPlace ? nodeId : nanoid();
                     const deliveryId = nanoid();
                     const parent = sourceNode?.position || { x: 0, y: 0 };
@@ -550,7 +562,9 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                             onVideoOutput: delivery.onVideoOutput,
                             onCancelUnconfirmed: requestOptions(controller).onCancelUnconfirmed,
                             onVideoJob: (job) => {
-                                if (taskId) useGenerationTaskStore.getState().setTaskOutput(taskId, videoId, job.promptId);
+                                if (taskId && workflowId) useGenerationTaskStore.getState().setTaskOutput(taskId, videoId, {
+                                    job, workflowId, workflowUpdatedAt: preset?.updatedAt, model,
+                                });
                                 deliverVideoNodes(projectId, (prev) => prev.map((node) => node.id === videoId && node.metadata?.videoRetry?.deliveryId === deliveryId
                                     ? { ...node, metadata: { ...node.metadata, comfyVideoJob: job } } : node));
                             },
@@ -692,7 +706,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
             const { setNodes } = generationWriters(projectId);
             const transfer = useVideoDeliveries.getState()[videoDeliveryKey(projectId, node.id)];
             if (transfer) { transfer.retry?.(); return; }
-            if (node.type === CanvasNodeType.Video && activeGenerationIds(projectId).has(node.id)) return;
+            if (node.type === CanvasNodeType.Video && hasPendingCanvasWork(projectId, new Set([node.id]))) return;
             const videoRetry = node.type === CanvasNodeType.Video ? node.metadata?.videoRetry : undefined;
             if (node.type === CanvasNodeType.Video && !videoRetry) {
                 message.warning(t("canvas.videoRetryUnavailable"));
@@ -774,6 +788,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                     if (controller.signal.aborted) return;
                     const taskId = generationTaskIdsRef.current.get(controller);
                     const deliveryId = nanoid();
+                    preserveVideoJob(projectId, node);
                     setNodes((items) => items.map((item) => item.id === node.id ? { ...item, metadata: { ...item.metadata, videoRetry: { ...videoRetry, deliveryId, taskId }, comfyVideoJob: undefined } } : item));
                     const delivery = createVideoDelivery(projectId, node.id, (video) => deliverVideoNodes(projectId, (prev) =>
                         prev.map((item) => item.id === node.id && item.metadata?.videoRetry?.deliveryId === deliveryId
@@ -785,7 +800,9 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                             onVideoOutput: delivery.onVideoOutput,
                             onCancelUnconfirmed: requestOptions(controller).onCancelUnconfirmed,
                             onVideoJob: (job) => {
-                                if (taskId) useGenerationTaskStore.getState().setTaskOutput(taskId, node.id, job.promptId);
+                                if (taskId && workflowId) useGenerationTaskStore.getState().setTaskOutput(taskId, node.id, {
+                                    job, workflowId, workflowUpdatedAt: videoRetry.workflowUpdatedAt, model: videoRetry.options.model,
+                                });
                                 setNodes((prev) => prev.map((item) => item.id === node.id && item.metadata?.videoRetry?.deliveryId === deliveryId
                                     ? { ...item, metadata: { ...item.metadata, comfyVideoJob: job } } : item));
                             },

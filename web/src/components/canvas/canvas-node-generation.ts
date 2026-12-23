@@ -40,7 +40,11 @@ export async function shouldIncludeAllVideoReferences(config: AiConfig) {
 export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string, includeAllConnected = false, inputs = buildNodeGenerationInputs(nodeId, nodes, connections)): NodeGenerationContext {
     const sourceNode = nodes.find((node) => node.id === nodeId);
     if (includeAllConnected || hasStableVideoReferences(sourceNode)) {
-        const missing = getGenerationResourceNodes(nodeId, nodes, connections, true).find((node) =>
+        const sources = getGenerationResourceNodes(nodeId, nodes, connections, true);
+        const stale = sources.find(({ type, metadata }) =>
+            metadata?.status === "loading" || (type === CanvasNodeType.Video && metadata?.status === "error" && metadata.content));
+        if (stale) throw new Error(i18n.t("canvas.referenceNotReady", { title: stale.title || stale.id }));
+        const missing = sources.find((node) =>
             node.metadata?.missingMedia || (node.type !== CanvasNodeType.Text && !node.metadata?.content));
         if (missing) throw new Error(i18n.t("canvas.referenceResourceMissing", { title: missing.title || missing.id }));
     }

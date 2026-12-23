@@ -1,35 +1,59 @@
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useEffectiveConfig } from "@/stores/use-config-store";
-import { recoverTaskVideo } from "@/stores/canvas/canvas-video-delivery";
+import { recoverSeparateVideo, recoverTaskVideo } from "@/stores/canvas/canvas-video-delivery";
 import type { CanvasNodeData } from "@/types/canvas";
-import { stopRegisteredGeneration, useGenerationTaskStore } from "@/stores/use-generation-task-store";
+import { readTaskArchive, stopRegisteredGeneration, useGenerationTaskStore, type GenerationTask, type TaskArchive } from "@/stores/use-generation-task-store";
 import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
 
 export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
     const { t } = useTranslation();
     const tasks = useGenerationTaskStore((state) => state.tasks);
-    const projectMap = new Map(projects.map((project) => [project.id, project]));
+    const archiveHead = useGenerationTaskStore(state => state.archiveHead);
+    const [archive, setArchive] = useState<TaskArchive>();
+    const [open, setOpen] = useState(false);
+    const older = archive ? archive.older : archiveHead;
+    const projectMap = useMemo(() => new Map((open ? projects : []).map(project =>
+        [project.id, { title: project.title, nodes: new Map(project.nodes.map(node => [node.id, node])) }])), [open, projects]);
     const config = useEffectiveConfig();
     const [recovering, setRecovering] = useState(false);
     const [error, setError] = useState("");
-    const recover = async (projectId: string, node: CanvasNodeData) => {
+    const showOlder = async (key: string) => {
         setRecovering(true);
         setError("");
-        try { await recoverTaskVideo(projectId, node, config); }
+        try { setArchive(await readTaskArchive(key)); }
         catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
         finally { setRecovering(false); }
     };
-    return <details className="rounded-lg border p-3">
+    const recover = async (task: GenerationTask, node?: CanvasNodeData) => {
+        setRecovering(true);
+        setError("");
+        try {
+            if (node) await recoverTaskVideo(task.projectId, node, config);
+            else await recoverSeparateVideo(task, config);
+        }
+        catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+        finally { setRecovering(false); }
+    };
+    return <details className="rounded-lg border p-3" onToggle={event => setOpen(event.currentTarget.open)}>
         <summary className="cursor-pointer text-sm font-medium">{t("canvas.allGenerationTasks")}</summary>
-        {!tasks.length ? <p className="mt-2 text-sm">{t("canvas.taskCenter.empty")}</p> : null}
+        {!tasks.length && !archive ? <p className="mt-2 text-sm">{t("canvas.taskCenter.empty")}</p> : null}
+        <div className="flex gap-3 text-sm">
+            {archive && <button disabled={recovering} type="button" className="underline" onClick={() => setArchive(undefined)}>{t("canvas.recentTasks")}</button>}
+            {older && <button disabled={recovering} type="button" className="underline" onClick={() => void showOlder(older)}>{t("canvas.olderTasks")}</button>}
+        </div>
         {error && <p role="alert">{error}</p>}
         <ul className="mt-2 max-h-64 overflow-auto">
-            {tasks.map((task) => {
+            {open && (archive?.tasks ?? tasks).map((task) => {
                 const project = projectMap.get(task.projectId);
                 const active = task.status === "queued" || task.status === "running";
-                const result = !active && task.backendId ? project?.nodes.find((node) => node.id === task.resultNodeId && node.metadata?.comfyVideoJob?.promptId === task.backendId) : undefined;
+                const node = task.resultNodeId ? project?.nodes.get(task.resultNodeId) : undefined;
+                const result = !active && task.backendId && node?.metadata?.comfyVideoJob?.promptId === task.backendId ? node : undefined;
+                const recoverable = project && !active && (result
+                    ? task.status === "unconfirmed" || !result.metadata?.storageKey || result.metadata.missingMedia || result.metadata.status === "error"
+                    : !!task.videoRecovery);
+                const inPlace = result?.metadata?.videoRetry ? result : undefined;
                 return <li key={task.id} className="flex flex-wrap justify-between gap-2 border-b py-2 text-sm">
                 <div>
                     <p>{task.title} · {t(`canvas.taskCenter.status.${task.status}`)}</p>
@@ -38,7 +62,8 @@ export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
                 <div className="flex gap-2">
                     {project ? <Link className="underline" to={`/canvas/${encodeURIComponent(task.projectId)}?nodeId=${encodeURIComponent(task.resultNodeId || task.runningNodeId)}`}>{project.title}</Link> : null}
                     {active ? <button className="underline" type="button" onClick={() => stopRegisteredGeneration(task.id)}>{t("canvas.taskCenter.cancel")}</button> : null}
-                    {result && (task.status === "unconfirmed" || !result.metadata?.storageKey || result.metadata.missingMedia || result.metadata.status === "error") && <button disabled={recovering} className="underline" type="button" onClick={() => void recover(task.projectId, result)}>{t("canvas.videoRecover")}</button>}
+                    {recoverable && (inPlace || task.videoRecovery) && <button disabled={recovering} className="underline" type="button"
+                        onClick={() => void recover(task, inPlace)}>{t(inPlace ? "canvas.videoRecover" : "canvas.recoverSeparate")}</button>}
                 </div>
             </li>})}
         </ul>

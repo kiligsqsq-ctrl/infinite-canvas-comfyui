@@ -17,8 +17,8 @@ export function beginVideoNode(current: CanvasNodeData, draft: CanvasNodeData): 
     };
 }
 
-export function restoreVideoVersion(node: CanvasNodeData, item: CanvasNodeHistoryItem) {
-    const { content, storageKey, mimeType, naturalWidth, naturalHeight, durationMs, bytes, videoSource } = item;
+export function restoreVideoVersion(node: CanvasNodeData, item: CanvasNodeHistoryItem, content = item.content) {
+    const { storageKey, mimeType, naturalWidth, naturalHeight, durationMs, bytes, videoSource } = item;
     const options = videoSource?.options;
     return replaceVideoContent(node, {
         content, storageKey, mimeType, naturalWidth, naturalHeight, durationMs, bytes,

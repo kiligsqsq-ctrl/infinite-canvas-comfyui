@@ -7,6 +7,7 @@ export function createEditHistory<T extends object>(initial: T) {
     const same = (next: T) => keys.every((key) => current[key] === next[key]);
     return {
         same,
+        snapshots: () => [current, ...past, ...future],
         reset(next: T) {
             current = next;
             past.length = future.length = 0;

@@ -5,6 +5,10 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Production soak: queue H3 jobs for over an hour, disconnect briefly, reconnect and compare the original prompt IDs. Check playback and saving on the production PC with H.264 and H.265 Main10.
+- While an upstream video is being replaced, confirm its old result cannot be submitted downstream. Reject ambiguous video outputs. Try deleting active nodes and projects during generation, recovery and saving.
+- After retrying in place, recover a previous job from All Tasks as a separate video. Check older tasks after 500 finished entries, and verify shared media, clipboard, undo, covers and historical restores after two idle cleanup intervals.
+
 - Reverse first/last loader IDs, use mask transforms and linked filenames, omit a slot or split H3 prompts. Compare preview and submitted ports. Recheck literal Picture numbers after disconnect; @ mentions stay bound by node ID.
 - Try H.264 and corrupt MP4 responses. Verify old video retention, immediate asset reuse, independent additions and conflicting edits across two windows.
 - Round-trip history, retry references and edit masks. Missing files must block import before writes. Check keyboard commands, crop, split, upscale and angle actions.

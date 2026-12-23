@@ -1,4 +1,5 @@
 import localforage from "localforage";
+import { cacheMediaUrl, forgetMediaUrl, readMediaUrl } from "./media-url-cache";
 
 import { nanoid } from "nanoid";
 import i18n from "@/i18n";
@@ -16,7 +17,6 @@ export type UploadedImage = {
 const store = localforage.createInstance({ name: "infinite-canvas", storeName: "image_files" });
 const imageLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_generation_logs" });
 const videoLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: "video_generation_logs" });
-const objectUrls = new Map<string, string>();
 
 export async function readImageStorageUsage() {
     const usage = { files: 0, bytes: 0 };
@@ -29,25 +29,14 @@ export async function uploadImage(input: string | Blob): Promise<UploadedImage> 
     const storageKey = `image:${nanoid()}`;
     await store.setItem(storageKey, blob);
     const url = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, url);
+    cacheMediaUrl(storageKey, url);
     const meta = await readImageMeta(url);
     return { url, storageKey, width: meta.width, height: meta.height, bytes: blob.size, mimeType: blob.type || meta.mimeType };
 }
 
 export async function resolveImageUrl(storageKey?: string, fallback = "") {
     if (!storageKey) return fallback;
-    const cached = objectUrls.get(storageKey);
-    if (cached) return cached;
-    let blob: Blob | null;
-    try {
-        blob = await getImageBlob(storageKey);
-    } catch {
-        return fallback;
-    }
-    if (!blob) return fallback;
-    const url = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, url);
-    return url;
+    return readMediaUrl(storageKey, getImageBlob, fallback);
 }
 
 export async function getImageBlob(storageKey: string) {
@@ -56,9 +45,7 @@ export async function getImageBlob(storageKey: string) {
 
 export async function setImageBlob(storageKey: string, blob: Blob) {
     await store.setItem(storageKey, blob);
-    const url = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, url);
-    return url;
+    return cacheMediaUrl(storageKey, URL.createObjectURL(blob));
 }
 
 export async function imageToDataUrl(image: { url?: string; dataUrl?: string; storageKey?: string }) {
@@ -76,9 +63,7 @@ export async function imageToDataUrl(image: { url?: string; dataUrl?: string; st
 export async function deleteStoredImages(keys: Iterable<string>) {
     await Promise.all(
         Array.from(new Set(keys)).map(async (key) => {
-            const url = objectUrls.get(key);
-            if (url) URL.revokeObjectURL(url);
-            objectUrls.delete(key);
+            forgetMediaUrl(key);
             await store.removeItem(key);
         }),
     );

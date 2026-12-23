@@ -1,10 +1,10 @@
 import localforage from "localforage";
+import { cacheMediaUrl, forgetMediaUrl, readMediaUrl } from "./media-url-cache";
 import { nanoid } from "nanoid";
 
 export type UploadedFile = { url: string; storageKey: string; bytes: number; mimeType: string; width?: number; height?: number; durationMs?: number };
 
 const store = localforage.createInstance({ name: "infinite-canvas", storeName: "media_files" });
-const objectUrls = new Map<string, string>();
 
 export async function readMediaStorageUsage() {
     const usage = { video: { files: 0, bytes: 0 }, audio: { files: 0, bytes: 0 }, other: { files: 0, bytes: 0 } };
@@ -32,7 +32,7 @@ export async function uploadMediaFile(input: string | Blob, prefix = "file", ver
     try {
         const meta = prefix === "video" || blob.type.startsWith("video/") ? await readVideoMeta(url, verifySamples) : blob.type.startsWith("audio/") ? await readAudioMeta(url) : {};
         await store.setItem(storageKey, blob);
-        objectUrls.set(storageKey, url);
+        cacheMediaUrl(storageKey, url);
         return { url, storageKey, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta };
     } catch (error) {
         URL.revokeObjectURL(url);
@@ -42,18 +42,7 @@ export async function uploadMediaFile(input: string | Blob, prefix = "file", ver
 
 export async function resolveMediaUrl(storageKey?: string, fallback = "") {
     if (!storageKey) return fallback;
-    const cached = objectUrls.get(storageKey);
-    if (cached) return cached;
-    let blob: Blob | null;
-    try {
-        blob = await getMediaBlob(storageKey);
-    } catch {
-        return fallback;
-    }
-    if (!blob) return fallback;
-    const url = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, url);
-    return url;
+    return readMediaUrl(storageKey, getMediaBlob, fallback);
 }
 
 export async function getMediaBlob(storageKey: string) {
@@ -62,17 +51,13 @@ export async function getMediaBlob(storageKey: string) {
 
 export async function setMediaBlob(storageKey: string, blob: Blob) {
     await store.setItem(storageKey, blob);
-    const url = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, url);
-    return url;
+    return cacheMediaUrl(storageKey, URL.createObjectURL(blob));
 }
 
 export async function deleteStoredMedia(keys: Iterable<string>) {
     await Promise.all(
         Array.from(new Set(keys)).map(async (key) => {
-            const url = objectUrls.get(key);
-            if (url) URL.revokeObjectURL(url);
-            objectUrls.delete(key);
+            forgetMediaUrl(key);
             await store.removeItem(key);
         }),
     );

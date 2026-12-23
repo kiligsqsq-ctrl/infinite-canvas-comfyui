@@ -421,26 +421,37 @@ function listenForComfyCompletion(comfyUrl: string, clientId: string) {
 
 async function waitForComfyOutput(comfyUrl: string, headers: Record<string, string>, promptId: string, outputNodeId: string, capability: Exclude<ModelCapability, "text">, signal?: AbortSignal, completion?: ReturnType<typeof listenForComfyCompletion>) {
     const startedAt = Date.now();
-    const deadline = startedAt + 3_600_000;
+    // Only time out an unverifiable job. Time spent queued or running is not a failure.
+    let lastConfirmed = startedAt;
     const pollInterval = capability === "video" && localMediaPlaybackUrl(comfyUrl) ? 750 : 2500;
     let lastQueueCheck = startedAt;
     let consecutiveMissing = 0;
-    let historyFailures = 0;
+    let disconnectedAt: number | undefined;
+    let retryDelay = 1000;
     for (;;) {
         if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
         let history: Record<string, unknown>;
         try {
-            history = (await axios.get<Record<string, unknown>>(`${comfyUrl}/history/${encodeURIComponent(promptId)}`, { headers, signal })).data;
-            historyFailures = 0;
+            history = (await axios.get<Record<string, unknown>>(`${comfyUrl}/history/${encodeURIComponent(promptId)}`, { headers, signal, timeout: 15_000 })).data;
+            disconnectedAt = undefined;
+            retryDelay = 1000;
         } catch (error) {
             if (signal?.aborted) throw error;
             consecutiveMissing = 0;
-            if (++historyFailures >= 3 || Date.now() >= deadline) throw new Error(`查询 ComfyUI 任务 ${promptId} 失败：${errorDetail(error)}`);
-            await delay(1000, signal);
+            const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+            if (status === 401 || status === 403) throw new Error(`无权查询 ComfyUI 任务 ${promptId}，请检查渠道配置。`);
+            // Reconnect to this prompt only. Retrying /prompt here would create a second job.
+            disconnectedAt ??= Date.now();
+            if (Date.now() - disconnectedAt >= 300_000) {
+                throw new Error(`已持续 5 分钟无法查询 ComfyUI 任务 ${promptId}，任务可能仍在运行。请恢复连接后找回成片，不要重复提交。${errorDetail(error)}`);
+            }
+            await delay(retryDelay, signal);
+            retryDelay = Math.min(retryDelay * 2, 10_000);
             continue;
         }
         const entry = history[promptId] as Record<string, unknown> | undefined;
         if (entry) {
+            lastConfirmed = Date.now();
             const status = entry.status as { status_str?: string; completed?: boolean; messages?: unknown[] } | undefined;
             const outputs = entry.outputs as Record<string, unknown> | undefined;
             const file = selectComfyOutput({ status, outputs }, outputNodeId, capability);
@@ -461,8 +472,9 @@ async function waitForComfyOutput(comfyUrl: string, headers: Record<string, stri
         if (!entry && Date.now() - startedAt > 30_000 && Date.now() - lastQueueCheck >= 2500) {
             lastQueueCheck = Date.now();
             try {
-                const queue = (await axios.get<{ queue_running?: unknown[]; queue_pending?: unknown[] }>(`${comfyUrl}/queue`, { headers, signal })).data;
+                const queue = (await axios.get<{ queue_running?: unknown[]; queue_pending?: unknown[] }>(`${comfyUrl}/queue`, { headers, signal, timeout: 10_000 })).data;
                 const entries = Array.isArray(queue?.queue_running) && Array.isArray(queue?.queue_pending) ? [...queue.queue_running, ...queue.queue_pending] : null;
+                if (entries?.some((row) => Array.isArray(row) && String(row[1]) === promptId)) lastConfirmed = Date.now();
                 const missing = entries?.every((item) => Array.isArray(item) && item.length > 1 && String(item[1]) !== promptId);
                 consecutiveMissing = missing ? consecutiveMissing + 1 : 0;
             } catch {
@@ -472,7 +484,7 @@ async function waitForComfyOutput(comfyUrl: string, headers: Record<string, stri
         } else if (entry) {
             consecutiveMissing = 0;
         }
-        if (Date.now() >= deadline) throw new Error("ComfyUI 工作流等待超时");
+        if (Date.now() - lastConfirmed >= 3_600_000) throw new Error(`一小时内无法确认 ComfyUI 任务 ${promptId} 的状态，请先检查后端队列和历史，不要重复提交。`);
         await delay(pollInterval, signal, completion ? (wake) => completion.subscribe(promptId, wake) : undefined);
     }
 }
@@ -486,16 +498,31 @@ export function selectComfyOutput(entry: HistoryEntry | undefined, outputNodeId:
     const status = entry?.status;
     if (status?.status_str === "error") throw new Error(`ComfyUI 执行失败：${historyError(status.messages)}`);
     if (!entry?.outputs || status?.completed === false || (status?.status_str && status.status_str !== "success")) return null;
-    const selected = findOutputFile(collectOutputFiles(entry.outputs[outputNodeId]), capability);
+    const mapped = collectOutputFiles(entry.outputs[outputNodeId]);
+    const selected = capability === "video" ? selectFinalVideo(mapped, outputNodeId) : findOutputFile(mapped, capability);
     if (selected) return selected;
     // A mapped PNG preview can accompany a single final video. Never guess between branches.
     if (!(status?.completed || status?.status_str === "success")) return null;
+    if (capability === "video") return selectFinalVideo(collectOutputFiles(entry.outputs), outputNodeId, true);
     const candidates = collectOutputFiles(entry.outputs)
         .map((item) => findOutputFile([item], capability))
         .filter((file): file is ComfyOutputFile => !!file && file.type === "output");
     const unique = new Map(candidates.map(file => [JSON.stringify([file.subfolder, file.filename]), file]));
     if (unique.size > 1) throw new Error(`输出节点 ${outputNodeId} 没有返回目标文件，其他分支有多个结果，请重新指定输出节点。`);
     return candidates[0] ?? null;
+}
+
+function selectFinalVideo(files: unknown[], outputNodeId: string, fallback = false) {
+    // VHS can emit both a preview and a final file. Ordering is not a contract.
+    const candidates = files.map((item) => findOutputFile([item], "video"))
+        .filter((file): file is ComfyOutputFile => !!file && (file.type === "output" || (!fallback && !file.type)));
+    const videos = candidates.filter(file => !/\.gif(?:\?|$)/i.test(file.filename));
+    const matching = videos.length ? videos : candidates;
+    const finals = matching.filter(file => file.type === "output");
+    const unique = new Map((finals.length ? finals : matching).map(file =>
+        [JSON.stringify([file.subfolder || "", file.filename]), file]));
+    if (unique.size > 1) throw new Error(`输出节点 ${outputNodeId} 有多个结果，无法确认唯一成片。请在工作流中指定单个成片输出。`);
+    return unique.values().next().value ?? null;
 }
 
 function collectOutputFiles(output: unknown): unknown[] {

@@ -9,6 +9,7 @@ import { registerVideoDeliveryWriter, useVideoDeliveries } from "@/stores/canvas
 import { useGenerationTaskStore } from "@/stores/use-generation-task-store";
 import type { CanvasAssistantSession, CanvasConnection, CanvasNodeData, ContextMenuState, ViewportTransform } from "@/types/canvas";
 import { createEditHistory } from "@/lib/canvas/canvas-edit-history";
+import { retainMedia } from "@/services/media-url-cache";
 
 // Each canvas mounts with key={projectId}; history and pending saves belong only to that project.
 export function useCanvasDocument(projectId: string, isNodeDragging: boolean) {
@@ -45,6 +46,7 @@ export function useCanvasDocument(projectId: string, isNodeDragging: boolean) {
     const entry = useMemo(() => ({ nodes, connections, chatSessions, activeChatId, backgroundMode, showImageInfo }),
         [nodes, connections, chatSessions, activeChatId, backgroundMode, showImageInfo]);
     const history = useState(() => createEditHistory(entry))[0];
+    useLayoutEffect(() => retainMedia(() => [entry, history.snapshots()]), [entry, history]);
     const historyCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const viewportSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 

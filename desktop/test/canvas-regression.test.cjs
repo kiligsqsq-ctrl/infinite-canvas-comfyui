@@ -8,10 +8,11 @@ function compile(source) {
     return ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
 }
 
-function loadSource(file, stubs = {}) {
+function loadSource(file, stubs = {}, globals = {}) {
     const source = fs.readFileSync(path.join(__dirname, "../../web/src", file), "utf8");
     const module = { exports: {} };
-    Function("require", "module", "exports", compile(source))((id) => Object.hasOwn(stubs, id) ? stubs[id] : require(id), module, module.exports);
+    Function("require", "module", "exports", ...Object.keys(globals), compile(source))(
+        (id) => Object.hasOwn(stubs, id) ? stubs[id] : require(id), module, module.exports, ...Object.values(globals));
     return module.exports;
 }
 
@@ -593,4 +594,209 @@ test("task identity, not shared node identity, scopes cancellation", () => {
     tasks.forgetGenerationStop("A");
     tasks.stopRegisteredGeneration("A");
     assert.deepEqual(stopped,["A"]);
+});
+
+test("replacing an upstream video cannot silently send its old file through a config node", () => {
+    const nodes = [mk("up", "video"), mk("cfg","config"), mk("down","video")];
+    const edges = [edge("up","cfg"), edge("cfg","down")];
+    const source = nodes[0].metadata;
+    source.storageKey = "video:old";
+    const submit = () => buildNodeGenerationContext("down", nodes, edges, "@[node:up]", true);
+    for (const status of ["loading","error"]) {
+        source.status = status;
+        assert.throws(submit, /referenceNotReady/);
+    }
+    source.status = "success";
+    source.storageKey = "video:new";
+    assert.deepEqual(submit().referenceVideos.map(v => v.storageKey), ["video:new"]);
+});
+
+test("mapped video prefers final files over temp or gif previews, never guesses between finals", () => {
+    const select = (...files) => api.selectComfyOutput({status:{completed:true}, outputs:{21:{gifs:files}}},"21","video");
+    const final = {filename:"done.mp4",type:"output",format:"video/h265-mp4"};
+    const preview = {filename:"preview.mp4",type:"temp"};
+    assert.equal(select(preview,final,final),final);
+    assert.equal(select({filename:"thumb.gif",type:"output"}, final),final);
+    assert.equal(select(preview),null);
+    assert.equal(select({filename:"source.mp4",type:"input"}),null);
+    assert.equal(select({filename:"old-compatible.mp4"}).filename,"old-compatible.mp4");
+    assert.throws(() => select(final,{...final,subfolder:"other"}),/多个结果/);
+});
+
+async function simulateQueue(mode) {
+    let now = 0, posts = 0, reads = 0, queueChecks = 0;
+    const workflow = { 1:{class_type:"Text",inputs:{text:""}},21:{class_type:"SaveVideo",inputs:{video:["1",0]}} };
+    const preset = {capability:"video",workflow,mapping:{prompt:{nodeId:"1",inputName:"text"},outputNodeId:"21",imageSlots:[],videoSlots:[],audioSlots:[]}};
+    const client = {
+        isAxiosError:() => false,
+        post:async () => { posts++; return {data:{prompt_id:"job"}}; },
+        get:async (url, options) => {
+            if (url.endsWith("/system_stats")) return {data:{}};
+            if (url.includes("/view?")) return {data:new Blob(["delivered"])};
+            assert.ok(options.timeout > 0);
+            if (url.endsWith("/queue")) {
+                queueChecks++;
+                const job = [[42,"job"]];
+                return {data:{queue_running:mode === "running" ? job : [],queue_pending:mode === "pending" ? job : []}};
+            }
+            assert.ok(url.endsWith("/history/job"));
+            reads++;
+            if (mode === "offline" || (mode === "flaky" && reads < 7)) throw Error("offline");
+            if (now < 3700000 && mode !== "flaky") return {data:{}};
+            return {data:{job:{status:{completed:true},outputs:{21:[{type:"output",filename:"done.mp4"}]}}}};
+        },
+    };
+    const runner = loadSource("services/api/comfy-workflow.ts",{
+        ...mappingStubs, axios:{default:client},
+        "@/lib/desktop-runtime":{localMediaPlaybackUrl:()=>true},
+        "@/services/comfy-workflow-storage":{getComfyWorkflowPreset:async()=>preset},
+    },{
+        Date:class extends Date { static now() { return now; } },
+        setTimeout(fn,ms) { now+=ms; if(now>4000000) throw Error("test guard"); queueMicrotask(fn); return 1; },
+        clearTimeout(){},
+    });
+    const result = await runner.runComfyWorkflow({workflowId:"w",config:{baseUrl:"http://localhost",apiKey:"stub"},capability:"video",prompt:"test"});
+    assert.equal(await result.text(), "delivered");
+    assert.equal(posts,1);
+    return {now,reads,queueChecks};
+}
+
+test("a queued or running job stays alive beyond one hour; missing jobs still terminate",async()=>{
+    for (const state of ["pending","running"]) {
+        const res=await simulateQueue(state);
+        assert.ok(res.now>3600000 && res.queueChecks>0);
+    }
+    await assert.rejects(simulateQueue("missing"), /未找到任务/);
+});
+
+test("reconnects to the original job without resubmitting; prolonged loss gives recovery instructions",async()=>{
+    const {now,reads}=await simulateQueue("flaky");
+    assert.equal(reads,7);
+    assert.ok(now>6000);
+    await assert.rejects(simulateQueue("offline"), /找回成片/);
+});
+
+test("media URL reads coalesce; active, undo and library consumers survive idle release", async () => {
+    let made=0, reads=0;
+    const revoked=[];
+    const cache=loadSource("services/media-url-cache.ts",{},{
+        URL:{createObjectURL:()=>"blob:"+(++made),revokeObjectURL:url=>revoked.push(url)},
+    });
+    const read=async key=>{reads++;return new Blob([key])};
+    const copies=await Promise.all(Array.from({length:100},()=>cache.readMediaUrl("video:shared",read,"")));
+    assert.equal(reads,1);
+    assert.equal(new Set(copies).size,1);
+    const image=await cache.readMediaUrl("image:cover",read,"");
+    const history=await cache.readMediaUrl("video:undo",read,"");
+    const release=cache.retainMedia(()=>[{content:copies[0]},{history:[{content:history}]}]);
+    const sweep=()=>cache.releaseIdleMedia([{data:{url:image}}]);
+    sweep();sweep();
+    assert.deepEqual(revoked,[]);
+    release();
+    sweep();sweep();
+    assert.deepEqual(revoked,[copies[0],history]);
+    assert.equal(await cache.readMediaUrl("image:cover",read,""),image);
+    assert.notEqual(await cache.readMediaUrl("video:shared",read,""),copies[0]);
+});
+
+test("opening a video canvas does not eagerly load eight historical files per node", async () => {
+    let reads=0;
+    const {hydrateCanvasImages}=loadSource("lib/canvas/canvas-generation-helpers.ts",{
+        ...stubs,"@/lib/canvas/canvas-node-factory":{},
+        "@/services/file-storage":{resolveMediaUrl:async key=>{reads++;return "blob:"+key}},
+    });
+    const history=Array.from({length:8},(_,i)=>({storageKey:"video:old"+i}));
+    const nodes=await hydrateCanvasImages(Array.from({length:100},(_,i)=>({type:"video",metadata:{storageKey:"video:"+i,history}})));
+    assert.equal(reads,100);
+    assert.equal(nodes[0].metadata.history.length,8);
+});
+
+function taskTestStore(archive) {
+    let id=0;
+    return loadSource("stores/use-generation-task-store.ts",{
+        zustand:require("../../web/node_modules/zustand"),
+        "zustand/middleware":require("../../web/node_modules/zustand/middleware"),
+        nanoid:{nanoid:()=>String(++id)},
+        "@/lib/localforage-storage":{localForageStorage:{getItem:()=>null,setItem:()=>{}},primaryLocalForageStorage:archive},
+    });
+}
+
+test("archive pages preserve every task, keep active and unresolved work, and tolerate storage failure",async()=>{
+    const pages=new Map();
+    let unavailable=true;
+    const tasks=taskTestStore({setItem:async(k,v)=>{if(unavailable) throw Error("disk");pages.set(k,v)},getItem:k=>pages.get(k)});
+    const store=tasks.useGenerationTaskStore;
+    const records=Array.from({length:5010},(_,i)=>({id:String(i),status:i%2?"completed":"canceled"}));
+    records.push(...["running","queued","failed","unconfirmed"].map(status=>({id:status,status})));
+    store.setState({tasks:records});
+    await assert.rejects(tasks.archiveFinishedTasks(),/disk/);
+    assert.equal(store.getState().tasks.length,5014);
+    unavailable=false;
+    await tasks.archiveFinishedTasks();
+    const recent=store.getState().tasks;
+    assert.ok(recent.length<=504);
+    assert.deepEqual(recent.slice(-4),records.slice(-4));
+    const all=[...recent];
+    let key=store.getState().archiveHead;
+    while(key){
+        const {tasks:older,older:next}=await tasks.readTaskArchive(key);
+        all.push(...older);key=next;
+    }
+    assert.equal(all.length,records.length);
+    assert.equal(new Set(all.map(r=>r.id)).size,all.length);
+});
+
+function deliveryFixture() {
+    const tasks=taskTestStore(new Map());
+    const store=tasks.useGenerationTaskStore;
+    const project={id:"p",nodes:[{id:"v",position:{x:1,y:2},width:300,metadata:{storageKey:"video:new"}}]};
+    const originalJob={origin:"http://localhost",outputNodeId:"21",promptId:"original"};
+    const delivery=loadSource("stores/canvas/canvas-video-delivery.ts",{
+        ...stubs, zustand:require("../../web/node_modules/zustand"),
+        "@/stores/use-generation-task-store":tasks,
+        "@/services/api/video":{storeGeneratedVideo:async({blob})=>({storageKey:"video:"+await blob.text()})},
+        "@/lib/canvas/canvas-node-factory":{createCanvasNode:(type,position,metadata)=>({type,position,metadata,id:"copy"}), videoMetadata:v=>v},
+        "@/lib/canvas/video-node-result":{},
+        "@/services/api/comfy-workflow":{recoverComfyVideo:async(c,id,job)=>{
+            assert.equal(id,"workflow");
+            assert.deepEqual(job,originalJob);
+            return {download:async()=>new Blob(["original"])};
+        }},
+        "./use-canvas-store":{useCanvasStore:{getState:()=>({openProject:()=>project,updateProject:(_,patch)=>Object.assign(project,patch)})}},
+    });
+    return {store,delivery,project,originalJob,tasks};
+}
+
+test("deletion locks only active nodes, related projects and saving transfers",()=>{
+    const {store,delivery}=deliveryFixture();
+    const task=store.getState().beginTask({projectId:"p",originNodeId:"o",runningNodeId:"r"});
+    store.getState().setTaskOutput(task,"v");
+    for (const id of ["o","r","v"]) assert.ok(delivery.hasPendingCanvasWork("p",new Set([id])));
+    assert.ok(delivery.hasPendingCanvasWork("p"));
+    assert.ok(!delivery.hasPendingCanvasWork("q"));
+    assert.ok(!delivery.hasPendingCanvasWork("p",new Set(["other"])));
+    store.getState().setTaskStatus(task,"canceled");
+    assert.ok(!delivery.hasPendingCanvasWork("p"));
+    const d=delivery.createVideoDelivery("p","v",()=>{});
+    d.onVideoOutput({playbackUrl:"video"});
+    assert.ok(delivery.hasPendingCanvasWork("p",new Set(["v"])));
+    d.cancel();
+    assert.ok(!delivery.hasPendingCanvasWork("p"));
+});
+
+test("backfill and recover an older job to its own node without overwriting a replacement",async()=>{
+    const {store,delivery,project,originalJob,tasks}=deliveryFixture();
+    const prior={projectId:"p",id:"prior",resultNodeId:"v",backendId:"original",status:"failed",title:"prior"};
+    store.setState({tasks:[prior]});
+    tasks.preserveVideoJob("p",{id:"v",metadata:{comfyVideoJob:originalJob,videoRetry:{
+        taskId:"prior",workflowId:"workflow",options:{model:"video"},prompt:"do not persist this",
+    }}});
+    const saved=store.getState().tasks[0];
+    assert.equal(saved.videoRecovery.job.promptId,"original");
+    assert.ok(!JSON.stringify(saved).includes("do not persist this"));
+    await delivery.recoverSeparateVideo(saved,{});
+    assert.deepEqual(project.nodes.map(n=>n.metadata.storageKey),["video:new","video:original"]);
+    assert.equal(store.getState().tasks[0].resultNodeId,"copy");
+    assert.equal(store.getState().tasks[0].status,"completed");
+    await assert.rejects(delivery.recoverSeparateVideo({...prior,backendId:"other"},{}),/无法确认/);
 });
