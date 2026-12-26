@@ -22,24 +22,28 @@ type AssetExportItem = {
 };
 
 export async function exportAssets(assets: Asset[], filename: string) {
-    const files: AssetExportItem[] = [];
-    const zipFiles: { name: string; data: BlobPart }[] = [];
-
-    await Promise.all(
-        assets.map(async (asset) => {
-            if (asset.kind !== "image" && asset.kind !== "video" && asset.kind !== "audio") return;
+    async function* entries() {
+        const files: AssetExportItem[] = [];
+        const seen = new Set<string>();
+        for (const asset of assets) {
+            if (asset.kind === "text") continue;
             const storageKey = asset.data.storageKey;
-            if (!storageKey) return;
+            if (!storageKey) {
+                if (asset.kind === "image" && asset.data.dataUrl?.startsWith("data:image/")) continue;
+                throw new Error("Missing asset key");
+            }
+            if (seen.has(storageKey)) continue;
+            seen.add(storageKey);
             const blob = asset.kind === "image" ? await getImageBlob(storageKey) : await getMediaBlob(storageKey);
-            if (!blob) return;
+            if (!blob?.size) throw new Error("Missing asset file");
             const path = `files/${safeFileName(storageKey)}.${fileExtension(blob.type, asset.kind)}`;
             files.push({ storageKey, path, mimeType: blob.type || asset.data.mimeType, bytes: blob.size });
-            zipFiles.push({ name: path, data: blob });
-        }),
-    );
-
-    const data: AssetExportFile = { app: "infinite-canvas", version: 1, exportedAt: new Date().toISOString(), assets, files };
-    const zip = await createZip([{ name: "assets.json", data: JSON.stringify(data, null, 2) }, ...zipFiles]);
+            yield { name: path, data: blob };
+        }
+        const data: AssetExportFile = { app: "infinite-canvas", version: 1, exportedAt: new Date().toISOString(), assets, files };
+        yield { name: "assets.json", data: JSON.stringify(data) };
+    }
+    const zip = await createZip(entries());
     saveAs(zip, filename);
 }
 

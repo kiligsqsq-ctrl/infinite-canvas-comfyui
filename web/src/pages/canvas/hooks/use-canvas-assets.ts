@@ -7,6 +7,7 @@ import { resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
 import { assetContentHash, hashBlob } from "@/lib/file-hash";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
+import { resolveAsset } from "@/hooks/use-asset-media";
 import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
 import { App } from "antd";
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
@@ -193,13 +194,19 @@ export function useCanvasAssets(
     useEffect(() => {
         if (!ready || !projectLoaded) return;
         const assetId = searchParams.get("assetId");
-        if (!assetId || handledAssetIdRef.current === assetId) return;
+        if (!assetId) { handledAssetIdRef.current = ""; return; }
+        if (handledAssetIdRef.current === assetId) return;
         const asset = useAssetStore.getState().assets.find((item) => item.id === assetId);
         if (!asset) return;
-        handledAssetIdRef.current = assetId;
-        handleAssetInsert(assetToInsertPayload(asset));
-        navigate(`/canvas/${projectId}`, { replace: true });
-    }, [handleAssetInsert, navigate, projectId, projectLoaded, ready, searchParams]);
+        let active = true;
+        void resolveAsset(asset).then(resolved => {
+            if (!active) return;
+            handledAssetIdRef.current = assetId;
+            handleAssetInsert(assetToInsertPayload(resolved));
+            navigate(`/canvas/${projectId}`, { replace: true });
+        }).catch(() => { if (active) message.error(t("assets.storageError")); });
+        return () => { active = false; };
+    }, [handleAssetInsert, navigate, projectId, projectLoaded, ready, searchParams, message, t]);
 
     return { handleAssetInsert, saveNodeAsset, assetPickerOpen, setAssetPickerOpen };
 }

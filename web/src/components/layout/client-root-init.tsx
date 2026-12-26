@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
+import { storageWarnings } from "@/lib/localforage-storage";
 import { App } from "antd";
 import { useTranslation } from "react-i18next";
 
@@ -9,6 +10,11 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
     const { message } = App.useApp();
     const { t } = useTranslation();
     const handledConfigParams = useRef(false);
+    const warning = useSyncExternalStore(storageWarnings.subscribe, storageWarnings.current);
+    useEffect(() => {
+        if (warning) message.warning({ key: "storage-warning", content: warning, duration: 0 });
+        else message.destroy("storage-warning");
+    }, [message, warning]);
     const updateConfig = useConfigStore((state) => state.updateConfig);
     const config = useConfigStore((state) => state.config);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);

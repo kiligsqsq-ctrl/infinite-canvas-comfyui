@@ -1,4 +1,4 @@
-import { buildNodeGenerationInputs } from "@/components/canvas/canvas-node-generation";
+import { buildNodeGenerationInputs } from "@/lib/canvas/canvas-node-generation";
 import { buildNodeMentionReferences, buildReferenceConnectionLabels } from "@/lib/canvas/canvas-resource-references";
 import type { CanvasConnection, CanvasNodeData } from "@/types/canvas";
 

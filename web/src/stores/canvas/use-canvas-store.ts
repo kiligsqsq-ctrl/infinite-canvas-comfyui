@@ -5,11 +5,13 @@ import { nanoid } from "nanoid";
 import i18n from "@/i18n";
 import { primaryLocalForageStorage } from "@/lib/localforage-storage";
 import { saveCanvasVersion } from "@/services/canvas-history-storage";
-import { commitProjectDirectory, readProjectDirectory } from "@/services/canvas-project-storage";
+import { commitProjectDirectory, readProjectDirectory, readProjectIndex, readProjectBody, type ProjectSummary } from "@/services/canvas-project-storage";
 import type { CanvasBackgroundMode } from "@/lib/canvas-theme";
 import type { CanvasAssistantSession, CanvasConnection, CanvasNodeData, ViewportTransform } from "@/types/canvas";
 
 export type CanvasProject = {
+    /** In-memory directory entry only. Never persist as a full project. */
+    summary?: ProjectSummary;
     id: string;
     title: string;
     createdAt: string;
@@ -41,15 +43,64 @@ const initialViewport: ViewportTransform = { x: 0, y: 0, k: 1 };
 const CANVAS_STORE_KEY = "infinite-canvas:canvas_store";
 type CanvasRecord = StorageValue<CanvasStore> & { primaryCanvasStorage?: boolean };
 type PersistedCanvasState = Pick<CanvasStore, "projects">;
-export const useCanvasSaveStatus = create<{ status: "saved" | "saving" | "failed"; loadError: "read" | "conflict" | null }>(() => ({ status: "saved", loadError: null }));
+export const useCanvasSaveStatus = create<{ status: "saved" | "saving" | "failed"; loadError: "read" | "conflict" | null; unavailable: string[] }>(() => ({ status: "saved", loadError: null, unavailable: [] }));
 let readyToWrite = false;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let queuedPersistState: PersistedCanvasState | null = null;
 let pendingWrite: { name: string; value: StorageValue<CanvasStore> } | null = null;
 let writing = false;
 let persistedProjects: CanvasProject[] = [];
+const commitListeners = new Set<(failed: boolean) => void>();
+
+// React may not have applied the delivery yet. Only a committed node/file pair proves durability.
+export function confirmVideoCommit(projectId: string, nodeId: string, storageKey: string): Promise<boolean> {
+    const contains = (projects: CanvasProject[]) => projects.find(project => project.id === projectId)?.nodes
+        .some(node => node.id === nodeId && node.metadata?.storageKey === storageKey && node.metadata?.status === "success");
+    if (contains(persistedProjects)) return Promise.resolve(true);
+    return new Promise(resolve => {
+        const finish = (ok: boolean) => {
+            clearTimeout(timeout);
+            commitListeners.delete(check);
+            resolve(ok);
+        };
+        const check = (failed: boolean) => {
+            if (contains(persistedProjects)) finish(true);
+            else if (failed) finish(false);
+        };
+        const timeout = setTimeout(() => finish(false), 15_000);
+        commitListeners.add(check);
+        if (pendingWrite && contains(pendingWrite.value.state.projects)) void flushCanvasSave();
+    });
+}
 let loadedDirectory: string | null = null;
 let conflictCopies: { primary: string; legacy: string } | undefined;
+
+const loading = new Map<string, Promise<CanvasProject>>();
+
+export async function loadCanvasProject(id: string): Promise<CanvasProject> {
+    const current = useCanvasStore.getState().openProject(id);
+    if (!current) throw new Error("画布不存在。");
+    if (!current.summary) return current;
+    const pending = loading.get(id);
+    if (pending) return pending;
+    const read = readProjectBody(CANVAS_STORE_KEY, id).then(project => {
+        const state = useCanvasStore.getState();
+        if (state.openProject(id) !== current || project.updatedAt !== current.updatedAt) throw new Error("画布已在其他窗口改变，请重新打开。");
+        const projects = state.projects.map(item => item === current ? project : item);
+        // Loading a body is not an edit: no autosave, no empty history version.
+        queuedPersistState = { projects };
+        persistedProjects = persistedProjects.map(item => item === current ? project : item);
+        if (pendingWrite) pendingWrite.value.state.projects = pendingWrite.value.state.projects.map(item => item === current ? project : item);
+        useCanvasStore.setState({ projects });
+        useCanvasSaveStatus.setState(s => ({ unavailable: s.unavailable.filter(key => key !== id) }));
+        return project;
+    }).catch(error => {
+        useCanvasSaveStatus.setState(s => ({ unavailable: [...new Set([...s.unavailable, id])] }));
+        throw error;
+    }).finally(() => loading.delete(id));
+    loading.set(id, read);
+    return read;
+}
 
 export function canvasConflictSummary() {
     if (!conflictCopies) return [];
@@ -111,19 +162,24 @@ export async function flushCanvasSave() {
         const nextById = new Map(nextProjects.map((project) => [project.id, project]));
         for (const previous of persistedProjects) {
             const next = nextById.get(previous.id);
-            if (!next) await saveCanvasVersion(previous, false, true);
+            if (!next) await saveCanvasVersion(previous.summary ? await readProjectBody(task.name, previous.id) : previous, false, true);
+            else if (previous.summary) continue;
             else if (next.nodes !== previous.nodes || next.connections !== previous.connections || next.chatSessions !== previous.chatSessions) {
                 // Routine history is best-effort; a history write error must not prevent ordinary edits from saving.
                 void saveCanvasVersion(previous).catch(() => {});
             }
         }
         loadedDirectory = await commitProjectDirectory(task.name, loadedDirectory, persistedProjects, nextProjects);
-        persistedProjects = nextProjects;
+        // A catalog entry can become fully loaded while this disk write is in flight.
+        const hydrated = new Map(persistedProjects.filter(item => !item.summary).map(item => [item.id, item]));
+        persistedProjects = nextProjects.map(item => item.summary ? hydrated.get(item.id) ?? item : item);
+        for (const check of commitListeners) check(false);
         if (!pendingWrite) setCanvasSaveStatus("saved");
     } catch {
         if (!pendingWrite) {
             pendingWrite = task;
             setCanvasSaveStatus("failed");
+            for (const check of commitListeners) check(true);
         }
     } finally {
         writing = false;
@@ -134,7 +190,10 @@ export async function flushCanvasSave() {
 const canvasStorage: PersistStorage<CanvasStore> = {
     getItem: async (name) => {
         loadedDirectory = await primaryLocalForageStorage.getItem(name);
-        const primary = loadedDirectory === null ? null : await readProjectDirectory(name, loadedDirectory);
+        const primary = loadedDirectory;
+        const directory = primary === null ? null : await readProjectIndex(name, primary);
+        useCanvasSaveStatus.setState({ unavailable: directory?.unavailable ?? [] });
+        if (directory) return { state: { projects: directory.projects } as CanvasStore, version: 0 };
         const primaryRecord = primary === null ? null : parseCanvasRecord(primary);
         const legacy = primaryRecord?.primaryCanvasStorage || typeof window === "undefined" ? null : window.localStorage.getItem(name);
         if (primary === null && legacy === null) return null;
@@ -155,7 +214,7 @@ const canvasStorage: PersistStorage<CanvasStore> = {
         pendingWrite = { name, value };
         setCanvasSaveStatus("saving");
         if (saveTimer) clearTimeout(saveTimer);
-        saveTimer = setTimeout(() => void flushCanvasSave(), 400);
+        saveTimer = setTimeout(() => void flushCanvasSave(), commitListeners.size ? 20 : 400);
     },
     removeItem: (name) => primaryLocalForageStorage.removeItem(name),
 };

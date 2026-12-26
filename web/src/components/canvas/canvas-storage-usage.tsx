@@ -14,7 +14,7 @@ export function CanvasStorageUsage() {
     const [state, setState] = useState<"idle" | "loading" | "failed">("idle");
     const [preview, setPreview] = useState<Awaited<ReturnType<typeof scanCanvasRecycle>>>();
     const busy = useGenerationTaskStore((s) => s.tasks.some((task) => task.status === "running" || task.status === "queued"));
-    const saved = useCanvasSaveStatus((s) => s.status === "saved");
+    const saved = useCanvasSaveStatus((s) => s.status === "saved" && !s.unavailable.length);
     const scan = async (action: "preview" | "move" | "restore" = "preview") => {
         setState("loading");
         try {

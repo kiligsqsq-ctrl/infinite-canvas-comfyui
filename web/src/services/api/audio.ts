@@ -22,7 +22,7 @@ function aiHeaders(config: AiConfig) {
 }
 
 export async function requestAudioGeneration(config: AiConfig, prompt: string, options?: RequestOptions): Promise<Blob> {
-    const requestConfig = resolveModelRequestConfig(config, config.model || config.audioModel);
+    const requestConfig = resolveModelRequestConfig(config, config.model || config.audioModel, "audio");
     const model = requestConfig.model.trim();
     const format = normalizeAudioFormatValue(config.audioFormat);
     const workflowId = resolveModelWorkflowId(config, config.model || config.audioModel);
@@ -42,6 +42,7 @@ export async function requestAudioGeneration(config: AiConfig, prompt: string, o
                 signal: options?.signal,
             });
         } catch (error) {
+            if (error instanceof Error && error.name === "ComfyJobUnconfirmed") throw error;
             throw new Error(readAxiosError(error, apiText("audioGenerationFailed")));
         }
     }

@@ -54,7 +54,8 @@ export function usePluginHost(params: PluginHostParams) {
                 ensureReady(config);
                 const references = toReferences(options?.references);
                 const items = references.length ? await requestEdit(config, prompt, references, undefined, { signal: options?.signal }) : await requestGeneration(config, prompt, { signal: options?.signal });
-                return { images: items.map((item) => item.dataUrl) };
+                const { blobToDataUrl } = await import("@/services/image-storage");
+                return { images: await Promise.all(items.map(item => "blob" in item && item.blob instanceof Blob ? blobToDataUrl(item.blob) : item.dataUrl)) };
             },
             generateVideo: async (prompt, options) => {
                 const config = {

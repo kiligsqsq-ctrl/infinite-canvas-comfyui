@@ -1,14 +1,16 @@
 import localforage from "localforage";
 import { nanoid } from "nanoid";
+import { canvasTransaction } from "./canvas-project-storage";
 
 import { getH3PromptEnhancedSlotMapping, getH3PromptEnhancedReferences, isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
-import { findComfyFrameCountBinding, findComfyFrameRateBinding, findH3ImageSizeBindings } from "@/lib/canvas/comfy-workflow-bindings";
+import { findComfyFrameRateBinding, findH3ImageSizeBindings } from "@/lib/canvas/comfy-workflow-bindings";
 import { guessMapping, validateWorkflowMapping, workflowBranch } from "@/lib/canvas/comfy-workflow-mapping";
 import type { ComfyWorkflow, ComfyWorkflowPreset } from "@/types/comfy-workflow";
 
 const store = localforage.createInstance({ name: "infinite-canvas", storeName: "comfy_workflows" });
 
-export async function saveComfyWorkflowPreset(input: Omit<ComfyWorkflowPreset, "id" | "updatedAt"> & { id?: string }) {
+export function prepareWorkflowPreset(input: Omit<ComfyWorkflowPreset, "id" | "updatedAt"> & { id?: string }) {
+    parseComfyWorkflow(input.workflow);
     const preset = withWorkflowBindings({ ...input, id: input.id || `workflow:${nanoid()}`, updatedAt: new Date().toISOString() });
     const active = workflowBranch(preset.workflow, preset.mapping.outputNodeId);
     validateWorkflowMapping(active, preset.mapping, preset.capability);
@@ -16,6 +18,21 @@ export async function saveComfyWorkflowPreset(input: Omit<ComfyWorkflowPreset, "
         const { error } = getH3PromptEnhancedReferences(active);
         if (error) throw new Error(error);
     }
+    return preset;
+}
+
+// Drafts are immutable once referenced. Save them together; never replace an old workflow on Cancel.
+export async function insertWorkflowPresets(presets: ComfyWorkflowPreset[]) {
+    if (!presets.length) return;
+    await store.ready();
+    await canvasTransaction(["comfy_workflows"], tx => {
+        const workflows = tx.objectStore("comfy_workflows");
+        for (const preset of presets) workflows.add(preset, preset.id);
+    });
+}
+
+export async function saveComfyWorkflowPreset(input: Omit<ComfyWorkflowPreset, "id" | "updatedAt"> & { id?: string }) {
+    const preset = prepareWorkflowPreset(input);
     await store.setItem(preset.id, preset);
     return preset;
 }
@@ -42,10 +59,10 @@ function withWorkflowBindings(preset: ComfyWorkflowPreset, fullGraph = true): Co
         mapping.width ??= size?.width;
         mapping.height ??= size?.height;
     }
-    if (preset.capability === "video" && !mapping.duration) {
-        mapping.duration = findComfyFrameCountBinding(branch);
-        if (mapping.duration) mapping.fps ??= findComfyFrameRateBinding(branch);
+    if (preset.capability === "video" && !mapping.duration && !mapping.fixedDuration) {
+        mapping.duration = guessMapping(branch, "video", mapping.outputNodeId).duration;
     }
+    if (preset.capability === "video" && mapping.duration) mapping.fps ??= findComfyFrameRateBinding(branch, mapping.outputNodeId);
     return { ...preset, workflow: fullGraph ? preset.workflow : branch, mapping };
 }
 

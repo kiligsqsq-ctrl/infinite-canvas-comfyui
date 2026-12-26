@@ -23,6 +23,7 @@ export async function scanCanvasRecycle(action: "preview" | "move" | "restore", 
     };
     for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
+        if (action !== "restore" && key?.startsWith("infinite-canvas:") && key.endsWith(":journal")) throw new Error("STORAGE_NOT_READY");
         if (key?.startsWith("infinite-canvas")) scan(localStorage.getItem(key));
     }
     const report = { candidates: [] as string[], bytes: 0, recycled: 0, recycledBytes: 0 };

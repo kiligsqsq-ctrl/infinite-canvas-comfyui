@@ -7,7 +7,8 @@ import { useTranslation } from "react-i18next";
 import { resolveImageUrl } from "@/services/image-storage";
 import { resolveMediaUrl } from "@/services/file-storage";
 import { retainMedia } from "@/services/media-url-cache";
-import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
+import { useNearViewport } from "@/hooks/use-asset-media";
+import { loadCanvasProject, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { useCanvasUiStore } from "@/stores/canvas/use-canvas-ui-store";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 
@@ -29,35 +30,41 @@ export function CanvasProjectCard({ project }: { project: CanvasProject }) {
     const editing = editingId === project.id;
     const selected = selectedIds.includes(project.id);
     const open = () => navigate(`/canvas/${project.id}${searchParams.toString() ? `?${searchParams.toString()}` : ""}`);
-    const saveTitle = () => {
+    const saveTitle = async () => {
+        try { await loadCanvasProject(project.id); }
+        catch (error) { message.error((error as Error).message); return; }
         renameProject(project.id, editingTitle);
         stopEditing();
     };
 
     const imageNode = project.nodes.find((node) => node.type === "image" && (node.metadata?.content || node.metadata?.storageKey));
     const videoNode = project.nodes.find((node) => node.type === "video" && (node.metadata?.storageKey || node.metadata?.content));
-    const preview = imageNode ?? videoNode;
+    const { ref, visible } = useNearViewport<HTMLElement>();
+    const key = project.summary?.cover?.storageKey ?? (imageNode ?? videoNode)?.metadata?.storageKey;
+    const content = (imageNode ?? videoNode)?.metadata?.content;
+    const kind = project.summary?.cover?.type ?? (imageNode ? "image" : "video");
     const [cover, setCover] = useState("");
     useEffect(() => retainMedia(() => cover), [cover]);
 
     useEffect(() => {
         let active = true;
         setCover("");
-        const resolve = imageNode ? resolveImageUrl : resolveMediaUrl;
-        void resolve(preview?.metadata?.storageKey, preview?.metadata?.content).then((url) => {
+        if (!visible) return;
+        const resolve = kind === "image" ? resolveImageUrl : resolveMediaUrl;
+        void resolve(key, content).then((url) => {
             if (active) setCover(url);
-        });
+        }).catch(() => { if (active) setCover(""); });
         return () => {
             active = false;
         };
-    }, [imageNode?.id, preview?.id, preview?.metadata?.content, preview?.metadata?.storageKey]);
+    }, [visible, kind, key, content]);
 
     return (
-        <article className="group flex min-h-44 cursor-pointer flex-col justify-between overflow-hidden rounded-2xl bg-[#f1eee8] p-5 transition hover:bg-[#ebe6dc] dark:bg-white/5 dark:hover:bg-white/10" onClick={() => !editing && open()}>
+        <article ref={ref} className="group flex min-h-44 cursor-pointer flex-col justify-between overflow-hidden rounded-2xl bg-[#f1eee8] p-5 transition hover:bg-[#ebe6dc] dark:bg-white/5 dark:hover:bg-white/10" onClick={() => !editing && open()}>
             <div className="-mx-5 -mt-5 mb-4 h-36 overflow-hidden bg-stone-200/60 dark:bg-white/5">
-                {cover && imageNode ? (
+                {cover && kind === "image" ? (
                     <img src={cover} alt="" className="h-full w-full object-cover" />
-                ) : cover && videoNode ? (
+                ) : cover && kind === "video" ? (
                     <video src={cover} muted playsInline preload="metadata" className="h-full w-full object-cover" />
                 ) : (
                     <div className="flex h-full items-center justify-center text-stone-400 dark:text-stone-500">
@@ -87,7 +94,7 @@ export function CanvasProjectCard({ project }: { project: CanvasProject }) {
                     >
                         <h2 className="truncate text-xl font-semibold">{project.title}</h2>
                         <p className="mt-3 text-sm leading-6 text-stone-600 dark:text-stone-400">
-                            {t("canvas.project.stats", { nodes: project.nodes.length, connections: project.connections.length })}
+                            {t("canvas.project.stats", { nodes: project.summary?.nodeCount ?? project.nodes.length, connections: project.summary?.edgeCount ?? project.connections.length })}
                         </p>
                     </button>
                 )}
@@ -107,7 +114,7 @@ export function CanvasProjectCard({ project }: { project: CanvasProject }) {
                                 size="small"
                                 shape="circle"
                                 icon={<Pin className={`size-4 ${project.pinned ? "text-amber-500" : ""}`} />}
-                                onClick={() => togglePinned(project.id)}
+                                onClick={() => void loadCanvasProject(project.id).then(() => togglePinned(project.id)).catch(error => message.error(error.message))}
                                 aria-label={t(project.pinned ? "canvas.unpinProject" : "canvas.pinProject")}
                                 title={t(project.pinned ? "canvas.unpinProject" : "canvas.pinProject")}
                             />

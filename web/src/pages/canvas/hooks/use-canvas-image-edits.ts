@@ -3,7 +3,8 @@ import { useTranslation } from "react-i18next";
 import { requestEdit } from "@/services/api/image";
 import { generationWriters } from "@/stores/canvas/canvas-video-delivery";
 import { useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
-import { uploadImage } from "@/services/image-storage";
+import { uploadGeneratedImage, uploadImage } from "@/services/image-storage";
+import { failureStatus } from "@/stores/canvas/generation-session";
 import { nanoid } from "nanoid";
 import { cropDataUrl, splitDataUrl, upscaleDataUrl } from "@/lib/canvas/canvas-image-data";
 import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
@@ -141,12 +142,12 @@ export function useCanvasImageEdits(
             let terminalStatus: CanvasGenerationTerminalStatus = "completed";
             try {
                 const image = await requestEdit(generationConfig, prompt, [source], { id: `${node.id}-mask`, name: "mask.png", type: "image/png", dataUrl: payload.maskDataUrl }, requestOptions(controller)).then((items) => items[0]);
-                const uploaded = await uploadImage(image.dataUrl);
+                const uploaded = await uploadGeneratedImage(image);
                 const size = fitNodeSize(uploaded.width, uploaded.height, node.width, node.height);
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt, ...generationMetadata } } : item)));
             } catch (error) {
                 if (controller.signal.aborted || isGenerationCanceled(error)) return;
-                terminalStatus = "failed";
+                terminalStatus = failureStatus(error);
                 const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.maskFailed");
                 message.error(errorDetails);
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails } } : item)));
@@ -226,12 +227,12 @@ export function useCanvasImageEdits(
                     undefined,
                     requestOptions(controller),
                 ).then((items) => items[0]);
-                const uploaded = await uploadImage(image.dataUrl);
+                const uploaded = await uploadGeneratedImage(image);
                 const size = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt, ...generationMetadata } } : item)));
             } catch (error) {
                 if (controller.signal.aborted || isGenerationCanceled(error)) return;
-                terminalStatus = "failed";
+                terminalStatus = failureStatus(error);
                 const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails } } : item)));
             } finally {

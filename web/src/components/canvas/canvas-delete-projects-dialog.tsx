@@ -2,7 +2,7 @@ import { App, Button, Modal } from "antd";
 import { hasPendingCanvasWork } from "@/stores/canvas/canvas-video-delivery";
 import { useTranslation } from "react-i18next";
 
-import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { loadCanvasProject, useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useCanvasUiStore } from "@/stores/canvas/use-canvas-ui-store";
 
 export function CanvasDeleteProjectsDialog() {
@@ -12,7 +12,9 @@ export function CanvasDeleteProjectsDialog() {
     const setDeleteIds = useCanvasUiStore((state) => state.setDeleteProjectIds);
     const removeSelectedIds = useCanvasUiStore((state) => state.removeSelectedProjectIds);
     const deleteProjects = useCanvasStore((state) => state.deleteProjects);
-    const confirm = () => {
+    const confirm = async () => {
+        try { await Promise.all(ids.map(loadCanvasProject)); }
+        catch (error) { message.error((error as Error).message); return; }
         if (ids.some(id => hasPendingCanvasWork(id))) return void message.warning(t("canvas.deleteBusy"));
         deleteProjects(ids);
         removeSelectedIds(ids);

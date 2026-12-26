@@ -31,6 +31,7 @@ export default function CanvasPage() {
     const autoOpenRef = useRef(false);
     const hydrated = useCanvasStore((state) => state.hydrated);
     const loadError = useCanvasSaveStatus((state) => state.loadError);
+    const unavailable = useCanvasSaveStatus(state => state.unavailable);
     const projects = useCanvasStore((state) => state.projects);
     const createProject = useCanvasStore((state) => state.createProject);
     const importProject = useCanvasStore((state) => state.importProject);
@@ -133,6 +134,10 @@ export default function CanvasPage() {
                         </Button>
                     </div>
                 </header>
+                {unavailable.length > 0 && <div role="alert" className="rounded-lg border p-3 text-sm">
+                    有 {unavailable.length} 张画布暂时无法读取。原记录已保留，其他画布可正常使用。请先在历史版本中恢复副本。
+                    <details className="mt-1"><summary>查看画布编号</summary>{unavailable.join("、")}</details>
+                </div>}
                 {hydrated ? <CanvasProjectHistory projects={projects} restore={(project) => enterProject(importProject({ ...project, title: t("canvas.restoredVersionTitle", { title: project.title }) }))} /> : null}
                 {hydrated ? <CanvasStorageUsage /> : null}
                 {hydrated ? <CanvasAllTasks projects={projects} /> : null}

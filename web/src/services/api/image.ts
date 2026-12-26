@@ -126,6 +126,16 @@ function normalizeQuality(quality: string) {
     return QUALITY_BASE[normalized] ? normalized : undefined;
 }
 
+export function comfyImageSettings(config: AiConfig, prompt: string, count = 1) {
+    const quality = normalizeQuality(config.quality);
+    const size = resolveRequestSize(quality, config.size);
+    const background = normalizeBackground(config.background);
+    return {
+        prompt: withSystemPrompt(config, prompt),
+        params: { size, quality, count, requestedSize: config.size, ...(background ? { background } : {}) },
+    };
+}
+
 /** Only "transparent" is forwarded; any other value (incl. empty) means keep the default opaque background. */
 function normalizeBackground(background: string | undefined) {
     return background?.trim().toLowerCase() === "transparent" ? "transparent" : undefined;
@@ -715,13 +725,10 @@ function parseGeminiImagePayload(payload: GeminiPayload) {
 }
 
 export async function requestGeneration(config: AiConfig, prompt: string, options?: RequestOptions) {
-    const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
+    const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel, "image");
     const n = Math.max(1, Math.min(15, Math.floor(Math.abs(Number(config.count)) || 1)));
     const workflowId = resolveModelWorkflowId(config, config.model || config.imageModel);
     if (workflowId) {
-        const quality = normalizeQuality(config.quality);
-        const requestSize = resolveRequestSize(quality, config.size);
-        const background = normalizeBackground(config.background);
         try {
             const result = await runComfyWorkflow({
                 capability: "image",
@@ -729,13 +736,13 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
                 workflowUpdatedAt: options?.workflowUpdatedAt,
                 onCancelUnconfirmed: options?.onCancelUnconfirmed,
                 config: requestConfig,
-                prompt: withSystemPrompt(requestConfig, prompt),
+                ...comfyImageSettings(requestConfig, prompt, n),
                 images: [],
-                params: { size: requestSize, quality, count: n, ...(background ? { background } : {}) },
                 signal: options?.signal,
             });
-            return [{ id: nanoid(), dataUrl: URL.createObjectURL(result) }];
+            return [{ id: nanoid(), dataUrl: "", blob: result }];
         } catch (error) {
+            if (error instanceof Error && error.name === "ComfyJobUnconfirmed") throw error;
             throw new Error(readAxiosError(error, apiText("requestFailed")));
         }
     }
@@ -776,21 +783,20 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
 }
 
 export async function requestEdit(config: AiConfig, prompt: string, references: ReferenceImage[], mask?: ReferenceImage, options?: RequestOptions) {
-    const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
+    const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel, "image");
     const n = Math.max(1, Math.min(15, Math.floor(Math.abs(Number(config.count)) || 1)));
     const requestPrompt = buildImageReferencePromptText(prompt, references);
     const workflowId = resolveModelWorkflowId(config, config.model || config.imageModel);
     if (workflowId) {
         if (mask) throw new Error("当前 ComfyUI 工作流未映射蒙版，已阻止无蒙版提交。请改用支持蒙版的图像编辑接口。");
-        const quality = normalizeQuality(config.quality);
-        const requestSize = resolveRequestSize(quality, config.size);
-        const background = normalizeBackground(config.background);
+        const settings = comfyImageSettings(requestConfig, requestPrompt, n);
         const refs = await Promise.all(
             references.map(async (image) => {
                 // Upload the stored original image as a Blob; large data: URLs break fetch in the desktop runtime.
                 if (image.storageKey) {
                     const stored = await getImageBlob(image.storageKey);
                     if (stored) return stored;
+                    throw new Error("参考图片已丢失，请重新选择原图。");
                 }
                 const url = image.dataUrl || image.url || (await imageToDataUrl(image));
                 return (await fetch(url)).blob();
@@ -803,13 +809,13 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
                 workflowUpdatedAt: options?.workflowUpdatedAt,
                 onCancelUnconfirmed: options?.onCancelUnconfirmed,
                 config: requestConfig,
-                prompt: withSystemPrompt(requestConfig, requestPrompt),
+                ...settings,
                 images: refs,
-                params: { size: requestSize, quality, count: n, ...(background ? { background } : {}) },
                 signal: options?.signal,
             });
-            return [{ id: nanoid(), dataUrl: URL.createObjectURL(result) }];
+            return [{ id: nanoid(), dataUrl: "", blob: result }];
         } catch (error) {
+            if (error instanceof Error && error.name === "ComfyJobUnconfirmed") throw error;
             throw new Error(readAxiosError(error, apiText("requestFailed")));
         }
     }
@@ -886,7 +892,7 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
 }
 
 export async function requestImageQuestion(config: AiConfig, messages: AiTextMessage[], onDelta: (text: string) => void, options?: RequestOptions) {
-    const requestConfig = resolveModelRequestConfig(config, config.model || config.textModel);
+    const requestConfig = resolveModelRequestConfig(config, config.model || config.textModel, "text");
     try {
         if (requestConfig.apiFormat === "gemini") {
             const answer = (await requestGeminiStreamingResponse(requestConfig, toGeminiBody(requestConfig, messages), onDelta, options)).content || apiText("noContent");

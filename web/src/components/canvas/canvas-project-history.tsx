@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { type CanvasProject } from "@/stores/canvas/use-canvas-store";
+import { loadCanvasProject, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { readCanvasVersions, saveCanvasVersion } from "@/services/canvas-history-storage";
 
 export function CanvasProjectHistory({ projects, restore }: { projects: CanvasProject[]; restore: (project: CanvasProject) => void }) {
@@ -14,7 +14,7 @@ export function CanvasProjectHistory({ projects, restore }: { projects: CanvasPr
         setFailed(false);
         try {
             const project = projects.find((item) => item.id === projectId);
-            if (save && project) await saveCanvasVersion(project, true);
+            if (save && project) await saveCanvasVersion(await loadCanvasProject(project.id), true);
             setEntries(await readCanvasVersions());
         } catch { setFailed(true); } finally { setBusy(false); }
     };

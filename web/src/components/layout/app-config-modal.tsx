@@ -8,26 +8,21 @@ import { ChannelEditorDrawer } from "@/components/layout/channel-editor-drawer";
 import { ConfigLocalStorage } from "@/components/layout/config-local-storage";
 import { ConfigLocalServiceStatus } from "@/components/layout/config-local-service-status";
 import { LOCAL_SERVICE_PRESETS, type LocalServicePreset } from "@/constant/local-service-presets";
-import { exportAppConfig, importAppConfig } from "@/services/config-file";
+import { exportAppConfig, importAppConfig, saveAppConfig } from "@/services/config-file";
 import { createModelChannel, isLocalModelChannel, isModelChannelReady, modelOptionsFromChannels, normalizeModelOptionValue, selectableModelsByCapability, useConfigStore, type AiConfig, type ApiCallFormat, type ConfigTabKey, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
 
 export function AppConfigPanel({ showDoneButton = false, initialTab = "channels" }: { showDoneButton?: boolean; initialTab?: ConfigTabKey }) {
-    const { message } = App.useApp();
+    const { message, modal } = App.useApp();
     const { t } = useTranslation();
     const configInputRef = useRef<HTMLInputElement>(null);
     const [activeTab, setActiveTab] = useState<ConfigTabKey>(initialTab);
     const [editingChannelId, setEditingChannelId] = useState("");
     const config = useConfigStore((state) => state.config);
-    const updateConfig = useConfigStore((state) => state.updateConfig);
     const shouldPromptContinue = useConfigStore((state) => state.shouldPromptContinue);
     const setConfigDialogOpen = useConfigStore((state) => state.setConfigDialogOpen);
     const clearPromptContinue = useConfigStore((state) => state.clearPromptContinue);
     const editingChannel = config.channels.find((channel) => channel.id === editingChannelId) || null;
     useEffect(() => setActiveTab(initialTab), [initialTab]);
-
-    const saveConfig = (nextConfig: AiConfig) => {
-        (Object.keys(nextConfig) as Array<keyof AiConfig>).forEach((key) => updateConfig(key, nextConfig[key]));
-    };
 
     const finishConfig = () => {
         const ready = config.channels.some(isModelChannelReady);
@@ -39,7 +34,9 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
 
     const loadConfigFile = async (file: File) => {
         try {
-            await importAppConfig(file);
+            if (!await modal.confirm({ title: "导入渠道和工作流？", content: "这会替换当前渠道配置。只导入可信文件，建议先导出当前配置作为备份。" })) return;
+            const { legacyWorkflows } = await importAppConfig(file);
+            if (legacyWorkflows) message.warning("旧版备份不包含工作流正文。换电脑后请重新导入 API 工作流。");
             message.success(t("config.imported"));
         } catch (error) {
             message.error(error instanceof Error ? error.message : t("config.importFailed"));
@@ -48,7 +45,7 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
         }
     };
 
-    const updateChannels = (channels: ModelChannel[]) => saveConfig(withChannels(config, channels));
+    const updateChannels = (channels: ModelChannel[]) => saveAppConfig(withChannels(config, channels));
 
     const addLocalChannel = (preset: LocalServicePreset) => {
         const existing = config.channels.find((channel) => channel.serviceType === preset.serviceType);
@@ -66,7 +63,8 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
         });
         const unusedDefault = config.channels.length === 1 && !config.channels[0].models.length && !config.channels[0].apiKey.trim();
         const channels = unusedDefault ? [{ ...channel, id: config.channels[0].id }] : [...config.channels, channel];
-        updateChannels(channels);
+        try { updateChannels(channels); }
+        catch (error) { message.error((error as Error).message); return; }
         setEditingChannelId(unusedDefault ? config.channels[0].id : channel.id);
     };
 
@@ -75,7 +73,8 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
             message.warning(t("config.channels.keepOne"));
             return;
         }
-        updateChannels(config.channels.filter((channel) => channel.id !== id));
+        try { updateChannels(config.channels.filter((channel) => channel.id !== id)); }
+        catch (error) { message.error((error as Error).message); }
     };
 
     const saveChannel = (channel: ModelChannel) => {
@@ -90,7 +89,11 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
                     <Button icon={<Upload className="size-4" />} onClick={() => configInputRef.current?.click()}>
                         {t("config.import")}
                     </Button>
-                    <Button icon={<Download className="size-4" />} onClick={exportAppConfig}>
+                    <Button icon={<Download className="size-4" />} onClick={() => modal.confirm({
+                        title: "备份配置和完整 API 工作流",
+                        content: "文件可能包含 API 密钥、提示词及本地路径，请勿公开分享。模型文件和 ComfyUI 插件不包含在内。",
+                        onOk: () => exportAppConfig().catch(error => { message.error(error.message); }),
+                    })}>
                         {t("config.export")}
                     </Button>
                     <input ref={configInputRef} type="file" accept="application/json,.json" className="hidden" onChange={(event) => event.target.files?.[0] && void loadConfigFile(event.target.files[0])} />

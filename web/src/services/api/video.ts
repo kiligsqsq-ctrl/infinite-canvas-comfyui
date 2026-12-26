@@ -24,7 +24,7 @@ type SeedanceTask = {
     video_url?: string;
 };
 type ApiEnvelope<T> = T | { code?: number | string; data?: T | null; msg?: string; message?: string; error?: { message?: string } };
-type RequestOptions = { workflowUpdatedAt?: string; signal?: AbortSignal; onVideoOutput?: (output: ComfyVideoOutput) => void; onVideoJob?: (job: ComfyVideoJob) => void; onCancelUnconfirmed?: (promptId: string) => void };
+type RequestOptions = { workflowUpdatedAt?: string; signal?: AbortSignal; onVideoOutput?: (output: ComfyVideoOutput) => void; onJobState?: (state: "queued" | "running") => void; onVideoJob?: (job: ComfyVideoJob) => void; onCancelUnconfirmed?: (promptId: string) => void };
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
 export type VideoGenerationResult = { blob?: Blob; url?: string; mimeType?: string };
@@ -100,7 +100,7 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
     const [warning] = videoInputWarnings(config, { image: references.length, video: videoReferences.length, audio: audioReferences.length });
     if (warning) throw new Error(warning);
     const selectedModel = (config.model || config.videoModel).trim();
-    const requestConfig = resolveModelRequestConfig(config, selectedModel);
+    const requestConfig = resolveModelRequestConfig(config, selectedModel, "video");
     const workflowId = resolveModelWorkflowId(config, selectedModel);
     if (workflowId) return createComfyVideoTask(requestConfig, selectedModel, workflowId, prompt, references, videoReferences, audioReferences, options);
     if (requestConfig.serviceType === "comfyui") throw new Error("请先在配置中为这个模型上传并保存 ComfyUI API 工作流");
@@ -121,7 +121,7 @@ export async function pollVideoGenerationTask(config: AiConfig, task: VideoGener
         comfyVideoResults.delete(task.id);
         return { status: "completed", result: entry.result };
     }
-    const requestConfig = resolveModelRequestConfig(config, task.model);
+    const requestConfig = resolveModelRequestConfig(config, task.model, "video");
     assertVideoConfig(requestConfig, requestConfig.model);
     return task.provider === "seedance" ? pollSeedanceTask(requestConfig, task, options) : pollOpenAIVideoTask(requestConfig, task, options);
 }
@@ -169,6 +169,7 @@ async function createComfyVideoTask(config: AiConfig, model: string, workflowId:
             signal: options?.signal,
             onVideoOutput: options?.onVideoOutput,
             onVideoJob: options?.onVideoJob,
+            onJobState: options?.onJobState,
             onCancelUnconfirmed: options?.onCancelUnconfirmed,
         }),
     };

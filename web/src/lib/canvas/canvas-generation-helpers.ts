@@ -3,8 +3,9 @@ import i18n from "@/i18n";
 import { imageToDataUrl, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { resolveMediaUrl } from "@/services/file-storage";
 import { imageMetadata, referenceUrl } from "@/lib/canvas/canvas-node-factory";
-import type { NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
-import type { CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
+import { selectImageVersion } from "@/lib/canvas/image-node-version";
+import type { NodeGenerationInput } from "@/lib/canvas/canvas-node-generation";
+import type { CanvasGenerationMode as CanvasNodeGenerationMode } from "@/types/canvas";
 import type { CanvasImageAngleParams } from "@/components/canvas/canvas-node-angle-dialog";
 import type { ReferenceImage } from "@/types/image";
 import { CanvasNodeType, type CanvasAssistantSession, type CanvasConnection, type CanvasNodeData, type CanvasNodeMetadata } from "@/types/canvas";
@@ -64,10 +65,22 @@ export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
                 const resolved = await resolveImageUrl(image.storageKey, "");
                 return { ...image, content: resolved, missingMedia: !resolved };
             }));
-            if (node.metadata?.storageKey) {
-                const resolved = await resolveImageUrl(node.metadata.storageKey, "");
-                return { ...node, metadata: { ...node.metadata, content: resolved, images, missingMedia: !resolved } };
+            const primary = images.find(image => image.id === node.metadata?.primaryImageId) || images[0];
+            const key = node.metadata?.storageKey;
+            if (key) {
+                const resolved = await resolveImageUrl(key, "");
+                // Legacy records may contain a different primary slot after a history restore.
+                // Keep both assets; never silently replace the stored version with another slot.
+                const selected = images.find(image => image.storageKey === key);
+                if (!selected && primary && resolved) {
+                    images.unshift({ id: "restored:" + key, status: "success", content: resolved, storageKey: key,
+                        naturalWidth: node.metadata?.naturalWidth || 0, naturalHeight: node.metadata?.naturalHeight || 0,
+                        bytes: node.metadata?.bytes || 0, mimeType: node.metadata?.mimeType || "" });
+                }
+                return { ...node, metadata: { ...node.metadata, content: resolved, images, missingMedia: !resolved,
+                    primaryImageId: selected?.id ?? images[0]?.id, ...(!selected && primary && resolved ? { count: images.length } : {}) } };
             }
+            if (!content && primary?.content) return { ...node, metadata: selectImageVersion({ ...node.metadata, images }, primary) };
             if (!content) return node;
             if (!content.startsWith("data:image/")) return node;
             return { ...node, metadata: { ...node.metadata, ...imageMetadata(await uploadImage(content)) } };
@@ -113,7 +126,9 @@ export function getInputSummary(inputs: NodeGenerationInput[]) {
 export function buildGenerationConfig(config: AiConfig, node: CanvasNodeData | undefined, mode: CanvasNodeGenerationMode): AiConfig {
     return {
         ...config,
-        model: resolveModelForCapability(config, node?.metadata?.model, mode),
+        // A saved media node owns its model, even if a channel was later reclassified.
+        // A config node switching between modes can still pick that mode's default.
+        model: node?.type === mode && node.metadata?.model ? node.metadata.model : resolveModelForCapability(config, node?.metadata?.model, mode),
         reasoningEffort: node?.metadata?.reasoningEffort || config.reasoningEffort || defaultConfig.reasoningEffort,
         quality: node?.metadata?.quality || config.quality || defaultConfig.quality,
         size: node?.metadata?.size || config.size || defaultConfig.size,
@@ -138,7 +153,7 @@ export function resetInterruptedGeneration(nodes: CanvasNodeData[]) {
                   metadata: {
                       ...node.metadata,
                       status: "error" as const,
-                      errorDetails: i18n.t("canvas.generation.interrupted"),
+                      errorDetails: i18n.t(node.metadata.comfyVideoJob ? "canvas.generation.recoverVideo" : "canvas.generation.interrupted"),
                       images: node.metadata.images?.map((image) => (image.status === "loading" ? { ...image, status: "error" as const, errorDetails: i18n.t("canvas.generation.interrupted") } : image)),
                   },
               }

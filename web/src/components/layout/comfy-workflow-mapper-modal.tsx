@@ -1,12 +1,13 @@
 ﻿import { Alert, App, Button, Collapse, Empty, Input, Modal, Select, Spin } from "antd";
+import { Checkbox } from "antd";
 import { FileUp, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { diagnoseWorkflow, guessMapping, guessWorkflowCapability, isMiniMaxH3Workflow } from "@/lib/canvas/comfy-workflow-mapping";
 import { checkComfyWorkflowCompatibility, type ComfyWorkflowCompatibility } from "@/services/api/comfy-workflow";
-import { getComfyWorkflowPreset, parseComfyWorkflow, saveComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
-import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping } from "@/types/comfy-workflow";
+import { getComfyWorkflowPreset, parseComfyWorkflow, prepareWorkflowPreset } from "@/services/comfy-workflow-storage";
+import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping, ComfyWorkflowPreset } from "@/types/comfy-workflow";
 
 type WorkflowCapability = "image" | "video" | "audio";
 
@@ -17,6 +18,7 @@ export function ComfyWorkflowMapperModal({
     capability,
     modelName,
     workflowId,
+    draftPreset,
     baseUrl,
     apiKey,
     onSave,
@@ -27,9 +29,10 @@ export function ComfyWorkflowMapperModal({
     capability: WorkflowCapability;
     modelName: string;
     workflowId?: string;
+    draftPreset?: ComfyWorkflowPreset;
     baseUrl: string;
     apiKey?: string;
-    onSave: (workflowId: string, capability: WorkflowCapability) => void;
+    onSave: (preset: ComfyWorkflowPreset) => void;
     onClear: () => void;
     onClose: () => void;
 }) {
@@ -64,7 +67,7 @@ export function ComfyWorkflowMapperModal({
             return () => void (active = false);
         }
         setLoading(true);
-        void getComfyWorkflowPreset(workflowId, true)
+        void (draftPreset ? Promise.resolve(draftPreset) : getComfyWorkflowPreset(workflowId, true))
             .then((preset) => {
                 if (!active || !preset) return;
                 setName(preset.name);
@@ -78,7 +81,7 @@ export function ComfyWorkflowMapperModal({
             })
             .finally(() => active && setLoading(false));
         return () => void (active = false);
-    }, [capability, message, modelName, open, t, workflowId]);
+    }, [capability, message, modelName, open, t, workflowId, draftPreset]);
 
     const report = useMemo(() => workflow ? diagnoseWorkflow(workflow, mapping, detectedCapability) : null, [workflow, mapping, detectedCapability]);
     const activeGraph = report?.active ?? null;
@@ -211,9 +214,9 @@ export function ComfyWorkflowMapperModal({
         setSaving(true);
         try {
             const capabilityToSave = detectedCapability;
-            const preset = await saveComfyWorkflowPreset({ id: workflowId, name: name.trim() || modelName || t("config.workflowMapper.untitled"), capability: capabilityToSave, workflow, mapping: normalizedMapping, sourceFileName: sourceFileName || undefined });
-            onSave(preset.id, capabilityToSave);
-            message.success(t("config.workflowMapper.saved"));
+            const preset = prepareWorkflowPreset({ name: name.trim() || modelName || t("config.workflowMapper.untitled"), capability: capabilityToSave, workflow, mapping: normalizedMapping, sourceFileName: sourceFileName || undefined });
+            onSave(preset);
+            message.success("已暂存映射，请保存渠道后生效。");
             onClose();
         } catch (error) {
             message.error(error instanceof Error ? error.message : t("config.workflowMapper.saveFailed"));
@@ -377,7 +380,9 @@ export function ComfyWorkflowMapperModal({
                                             <div className="space-y-4">
                                                 <div className="grid gap-4 md:grid-cols-2">
                                                     <BindingField label={t("config.workflowMapper.prompt")} value={mapping.prompt} options={bindingOptions} required onChange={(prompt) => setMapping((current) => ({ ...current, prompt }))} />
-                                                    <BindingField label={t("config.workflowMapper.duration")} value={mapping.duration} options={bindingOptions} onChange={(duration) => setMapping((current) => ({ ...current, duration }))} />
+                                                    <BindingField label={t("config.workflowMapper.duration")} value={mapping.duration} options={bindingOptions} onChange={(duration) => setMapping((current) => ({ ...current, duration, fixedDuration: false }))} />
+                                                    {videoCapability && !mapping.duration && <Checkbox checked={Boolean(mapping.fixedDuration)} onChange={event => setMapping(current => ({ ...current, fixedDuration: event.target.checked }))}>使用工作流固定时长（不应用画布秒数）</Checkbox>}
+                                                    {videoCapability && <BindingField label="帧率（仅秒数转帧数时读取）" value={mapping.fps} options={bindingOptions} onChange={(fps) => setMapping(current => ({ ...current, fps }))} />}
                                                     <BindingField label={t("config.workflowMapper.ratio")} value={mapping.ratio} options={bindingOptions} onChange={(ratio) => setMapping((current) => ({ ...current, ratio }))} />
                                                     <BindingField label={t("config.workflowMapper.resolution")} value={mapping.resolution} options={bindingOptions} onChange={(resolution) => setMapping((current) => ({ ...current, resolution }))} />
                                                     <BindingField label={t("config.workflowMapper.width")} value={mapping.width} options={bindingOptions} onChange={(width) => setMapping((current) => ({ ...current, width }))} />

@@ -4,8 +4,9 @@ import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Group, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 import { useTranslation } from "react-i18next";
-import { clearFailedVideoDelivery, hasPendingCanvasWork, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
+import { clearFailedVideoDelivery, hasPendingCanvasWork, recoverRecordedVideo, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
 import { restoreVideoVersion } from "@/lib/canvas/video-node-result";
+import { removeBatchVersion, restoreImageVersion, selectImageVersion } from "@/lib/canvas/image-node-version";
 import { defaultConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { uploadImage } from "@/services/image-storage";
 import { uploadMediaFile } from "@/services/file-storage";
@@ -79,7 +80,12 @@ const VIDEO_NODE_MAX_WIDTH = 420;
 function remapCopiedPromptReferences(metadata: CanvasNodeData["metadata"], idMap: Map<string, string>) {
     if (!metadata) return undefined;
     const remap = (text?: string) => text?.replace(/@\[node:([^\]]+)\]/g, (token, id: string) => idMap.has(id) ? `@[node:${idMap.get(id)}]` : token);
-    return { ...metadata, content: remap(metadata.content), prompt: remap(metadata.prompt), composerContent: remap(metadata.composerContent), groupId: metadata.groupId ? idMap.get(metadata.groupId) : undefined, videoRetry: undefined, comfyVideoJob: undefined };
+    return {
+        ...metadata, content: remap(metadata.content), prompt: remap(metadata.prompt), composerContent: remap(metadata.composerContent),
+        groupId: metadata.groupId ? idMap.get(metadata.groupId) : undefined, videoRetry: undefined, comfyVideoJob: undefined,
+        ...(metadata.status === "loading" && { status: metadata.content ? "success" as const : "idle" as const, errorDetails: undefined }),
+        images: metadata.images?.map(image => image.status === "loading" ? { ...image, status: "idle" as const } : image),
+    };
 }
 const VIDEO_NODE_MAX_HEIGHT = 420;
 // Stable empty reference array prevents `... || []` from invalidating CanvasNode's React.memo on every render.
@@ -502,6 +508,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     }, [cancelPendingConnectionCreate]);
 
     const clearCanvas = useCallback(() => {
+        if (hasPendingCanvasWork(projectId)) return void message.warning(t("canvas.deleteBusy"));
         setNodes([]);
         setConnections([]);
         setInfoNodeId(null);
@@ -512,7 +519,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         setRunningNodeId(null);
         deselectCanvas();
         setClearConfirmOpen(false);
-    }, [deselectCanvas]);
+    }, [deselectCanvas, projectId, message, t]);
 
     const duplicateNode = useCallback((nodeId: string) => {
         const source = nodesRef.current.find((node) => node.id === nodeId);
@@ -523,6 +530,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             ...source,
             id,
             title: `${source.title} Copy`,
+            metadata: remapCopiedPromptReferences(source.metadata, new Map()),
             position: { x: source.position.x + 36, y: source.position.y + 36 },
         };
 
@@ -762,20 +770,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                         if (!content || node.metadata?.status === NODE_STATUS_LOADING) return node;
                         return restoreVideoVersion(node, item, content);
                     }
-                    const current = node.metadata?.content;
-                    return {
-                        ...node,
-                        metadata: {
-                            ...node.metadata,
-                            content,
-                            storageKey: item.storageKey,
-                            mimeType: item.mimeType,
-                            history: [
-                                ...(current ? [{ content: current, storageKey: node.metadata?.storageKey, mimeType: node.metadata?.mimeType, createdAt: new Date().toISOString() }] : []),
-                                ...(node.metadata?.history || []).filter((entry) => entry !== item),
-                            ].slice(-8),
-                        },
-                    };
+                    return restoreImageVersion(node, item, content);
                 }),
             );
         },
@@ -1254,16 +1249,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     ...node,
                     position: { x: node.position.x + node.width / 2 - size.width / 2, y: node.position.y + node.height / 2 - size.height / 2 },
                     ...size,
-                    metadata: {
-                        ...node.metadata,
-                        content: image.content,
-                        storageKey: image.storageKey,
-                        naturalWidth: image.naturalWidth,
-                        naturalHeight: image.naturalHeight,
-                        bytes: image.bytes,
-                        mimeType: image.mimeType,
-                        primaryImageId: image.id,
-                    },
+                    metadata: selectImageVersion(node.metadata!, image),
                 };
             }),
         );
@@ -1515,8 +1501,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         setNodes((prev) =>
             prev.map((item) => {
                 if (item.id !== nodeId) return item;
-                const images = item.metadata?.images?.filter((image) => image.id !== imageId) || [];
-                return { ...item, metadata: { ...item.metadata, images, count: images.length, primaryImageId: item.metadata?.primaryImageId === imageId ? images[0]?.id : item.metadata?.primaryImageId } };
+                return { ...item, metadata: removeBatchVersion(item.metadata || {}, imageId) };
             }),
         );
     }, []);
@@ -1799,6 +1784,10 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     onRetryTask={(originNodeId, taskId) => {
                         const node = nodesRef.current.find((item) => item.id === originNodeId);
                         const task = useGenerationTaskStore.getState().tasks.find((item) => item.id === taskId);
+                        if (task?.status === "unconfirmed" && (task.localVideo || task.videoRecovery)) {
+                            void recoverRecordedVideo(task, effectiveConfig).catch(error => message.warning(error.message));
+                            return;
+                        }
                         if ((task?.mode === "video" || node?.type === CanvasNodeType.Video) && node?.metadata?.videoRetry?.taskId !== taskId) {
                             message.warning(t("canvas.videoRetryUnavailable"));
                             return;

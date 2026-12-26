@@ -4,7 +4,9 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { testChannelConnection } from "@/services/api/channel";
-import { deleteComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
+import { deleteComfyWorkflowPreset, insertWorkflowPresets } from "@/services/comfy-workflow-storage";
+import type { ComfyWorkflowPreset } from "@/types/comfy-workflow";
+import { useConfigStore } from "@/stores/use-config-store";
 import { channelRequiresApiKey, defaultBaseUrlForApiFormat, guessCapability, isLocalModelChannel, normalizeChannelModels, type ApiCallFormat, type ChannelModel, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
 import { ComfyWorkflowMapperModal } from "./comfy-workflow-mapper-modal";
 import { ModelSelectModal } from "./model-select-modal";
@@ -16,6 +18,8 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
     const [selectOpen, setSelectOpen] = useState(false);
     const [workflowTarget, setWorkflowTarget] = useState<ChannelModel | null>(null);
     const [workflowIdsToDelete, setWorkflowIdsToDelete] = useState<Set<string>>(new Set());
+    const [presets, setPresets] = useState(new Map<string, ComfyWorkflowPreset>());
+    const [saving, setSaving] = useState(false);
     const [testingConnection, setTestingConnection] = useState(false);
     const apiFormatOptions: Array<{ label: string; value: ApiCallFormat }> = [
         { label: "OpenAI", value: "openai" },
@@ -29,6 +33,7 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
         if (open && channel) {
             setDraft(channel);
             setWorkflowIdsToDelete(new Set());
+            setPresets(new Map());
         }
     }, [open, channel]);
 
@@ -117,9 +122,26 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
     };
 
     const save = async () => {
-        await Promise.all(Array.from(workflowIdsToDelete).map(deleteComfyWorkflowPreset));
-        onSave({ ...draft, name: draft.name.trim() || t("config.channels.unnamed"), models: normalizeChannelModels(draft.models) });
-        onClose();
+        if (saving) return;
+        const models = normalizeChannelModels(draft.models);
+        if (models.length !== draft.models.length) return void message.error("模型名称不能为空或重复。");
+        setSaving(true);
+        try {
+            const pending = [...presets.values()].filter(preset => models.some(model => model.workflowId === preset.id));
+            await insertWorkflowPresets(pending);
+            // A retry after localStorage failure must not insert the same IndexedDB keys twice.
+            if (pending.length) setPresets(previous => {
+                const next = new Map(previous);
+                for (const preset of pending) next.delete(preset.id);
+                return next;
+            });
+            onSave({ ...draft, name: draft.name.trim() || t("config.channels.unnamed"), models });
+            const used = new Set(useConfigStore.getState().config.channels.flatMap(c => c.models.map(m => m.workflowId)));
+            const removed = await Promise.allSettled([...workflowIdsToDelete].filter(id => !used.has(id)).map(deleteComfyWorkflowPreset));
+            if (removed.some(result => result.status === "rejected")) message.warning("配置已保存，部分未使用的旧工作流仍保留在本地。");
+            onClose();
+        } catch (error) { message.error((error as Error).message); }
+        finally { setSaving(false); }
     };
 
     return (
@@ -127,12 +149,12 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
             open={open}
             width={640}
             title={t("config.channelEditor.title")}
-            onClose={onClose}
+            onClose={saving ? undefined : onClose}
             styles={{ body: { paddingTop: 16 } }}
             extra={
                 <Space>
-                    <Button onClick={onClose}>{t("common.cancel")}</Button>
-                    <Button type="primary" onClick={() => void save()}>
+                    <Button disabled={saving} onClick={onClose}>{t("common.cancel")}</Button>
+                    <Button type="primary" loading={saving} onClick={() => void save()}>
                         {t("common.save")}
                     </Button>
                 </Space>
@@ -235,9 +257,13 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
                     capability={workflowTarget.capability}
                     modelName={workflowTarget.name}
                     workflowId={workflowTarget.workflowId}
+                    draftPreset={presets.get(workflowTarget.workflowId || "")}
                     baseUrl={draft.baseUrl}
                     apiKey={draft.apiKey}
-                    onSave={(workflowId, capability) => setWorkflow(workflowTarget.name, workflowId, capability)}
+                    onSave={preset => {
+                        setPresets(previous => new Map(previous).set(preset.id, preset));
+                        setWorkflow(workflowTarget.name, preset.id, preset.capability);
+                    }}
                     onClear={() => setWorkflow(workflowTarget.name, undefined)}
                     onClose={() => setWorkflowTarget(null)}
                 />

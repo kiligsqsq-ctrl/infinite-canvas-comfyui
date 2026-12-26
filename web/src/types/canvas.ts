@@ -62,6 +62,7 @@ export type CanvasNodeMetadata = {
     fontSize?: number;
     generationMode?: CanvasGenerationMode;
     generationType?: CanvasImageGenerationType;
+    generationReceipt?: import("@/lib/canvas/generation-snapshot").GenerationReceipt;
     model?: string;
     reasoningEffort?: "auto" | "low" | "medium" | "high" | "xhigh";
     size?: string;
@@ -81,6 +82,7 @@ export type CanvasNodeMetadata = {
     comfyVideoJob?: import("@/services/api/comfy-workflow").ComfyVideoJob;
     videoSource?: CanvasNodeMetadata["videoRetry"];
     videoRetry?: {
+        receipt?: import("@/lib/canvas/generation-snapshot").GenerationReceipt;
         taskId?: string;
         editorPrompt?: string;
         deliveryId?: string;

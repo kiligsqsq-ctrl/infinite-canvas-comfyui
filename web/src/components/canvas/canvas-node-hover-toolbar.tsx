@@ -213,6 +213,7 @@ export function CanvasNodeInfoModal({ node, open, onClose }: { node: CanvasNodeD
     const [view, setView] = useState<"info" | "json">("info");
     const imageBytes = node?.type === CanvasNodeType.Image && node.metadata?.content ? getDataUrlByteSize(node.metadata.content) : 0;
     const batchCount = node?.type === CanvasNodeType.Image ? node.metadata?.images?.length || 0 : 0;
+    const receipt = node?.metadata?.videoSource?.receipt ?? node?.metadata?.generationReceipt ?? (!node?.metadata?.content ? node?.metadata?.videoRetry?.receipt : undefined);
     const json = useMemo(() => {
         if (!node) return "";
         return JSON.stringify(
@@ -258,6 +259,20 @@ export function CanvasNodeInfoModal({ node, open, onClose }: { node: CanvasNodeD
                             <InfoRow label={t("canvas.nodeToolbar.size")} value={`${Math.round(node.width)} x ${Math.round(node.height)}`} />
                             <InfoRow label={t("canvas.nodeToolbar.position")} value={`${Math.round(node.position.x)}, ${Math.round(node.position.y)}`} />
                             <InfoRow label={t("canvas.nodeToolbar.status")} value={node.metadata?.status || "idle"} />
+                            {receipt && [receipt.images, receipt.videos, receipt.audios].every(items =>
+                                Array.isArray(items) && items.every(item => typeof item?.nodeId === "string")) && (
+                                <details className="space-y-2 text-sm">
+                                    <summary className="cursor-pointer">生成记录 · {receipt.images.length} 图 / {receipt.videos.length} 视频 / {receipt.audios.length} 音频</summary>
+                                    <InfoRow label="模型" value={receipt.model} />
+                                    <InfoRow label="服务" value={receipt.origin} />
+                                    {receipt.workflowId && <InfoRow label="工作流" value={[receipt.workflowName, receipt.workflowUpdatedAt, "#" + receipt.outputNodeId].join(" · ")} />}
+                                    {node.type === CanvasNodeType.Video && <InfoRow label="时长 / 比例 / 画质" value={[receipt.seconds, receipt.size, receipt.resolution].join(" · ")} />}
+                                    <InfoRow label="生成提示词" value={receipt.prompt} />
+                                    {(["images", "videos", "audios"] as const).map((kind, k) => receipt[kind].map((item, index) => (
+                                        <InfoRow key={kind + index} label={["图片", "视频", "音频"][k] + (index + 1)} value={item.nodeId + (item.storageKey ? " · " + item.storageKey : "")} />
+                                    )))}
+                                </details>
+                            )}
                             {batchCount > 1 ? <InfoRow label={t("canvas.nodeToolbar.imageGroup")} value={t("canvas.configNode.images", { count: batchCount })} /> : null}
                             {node.metadata?.prompt ? <InfoRow label={t("canvas.configNode.prompt")} value={node.metadata.prompt} /> : null}
                             {imageBytes ? <InfoRow label={t("canvas.nodeToolbar.imageSize")} value={formatBytes(imageBytes)} /> : null}

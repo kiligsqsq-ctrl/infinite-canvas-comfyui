@@ -11,16 +11,29 @@ export function isComfyFrameCountInput(inputName: string) {
     return /^(?:length|num_frames|frame_count|frames|video_length)$/i.test(inputName);
 }
 
-export function findComfyFrameCountBinding(workflow: ComfyWorkflow): ComfyInputBinding | undefined {
-    for (const [nodeId, node] of Object.entries(workflow)) {
-        const inputName = Object.keys(node.inputs).find((name) => isComfyFrameCountInput(name) && name.toLowerCase() !== "length" && typeof node.inputs[name] === "number");
-        if (inputName) return { nodeId, inputName };
-    }
+export function isComfyFrameCountBinding(workflow: ComfyWorkflow, binding: ComfyInputBinding) {
+    if (isComfyFrameCountInput(binding.inputName)) return true;
+    // A numeric primitive feeding num_frames directly takes frames. When a math
+    // node converts seconds to frames (e.g. H3 two-pass), leave its input in seconds.
+    if (!/^(value|number|int|float)$/i.test(binding.inputName)) return false;
+    return Object.values(workflow).some(node => Object.entries(node.inputs).some(([name, value]) =>
+        isComfyFrameCountInput(name) && Array.isArray(value) && String(value[0]) === binding.nodeId && value[1] === 0));
 }
 
-export function findComfyFrameRateBinding(workflow: ComfyWorkflow): ComfyInputBinding | undefined {
+export function findComfyFrameRateBinding(workflow: ComfyWorkflow, outputNodeId?: string): ComfyInputBinding | undefined {
+    const choices: ComfyInputBinding[] = [];
     for (const [nodeId, node] of Object.entries(workflow)) {
-        const inputName = Object.keys(node.inputs).find((name) => /^(fps|frame_rate)$/i.test(name) && typeof node.inputs[name] === "number");
-        if (inputName) return { nodeId, inputName };
+        if (/load|preview/i.test(node.class_type || "")) continue;
+        for (const [inputName, value] of Object.entries(node.inputs)) {
+            if (!/^(fps|frame_rate)$/i.test(inputName)) continue;
+            const upstream = Array.isArray(value) ? String(value[0]) : "";
+            const source = workflow[upstream];
+            const binding = typeof value === "number" ? { nodeId, inputName }
+                : source && typeof source.inputs.value === "number" ? { nodeId: upstream, inputName: "value" } : undefined;
+            if (!binding) continue;
+            if (nodeId === outputNodeId) return binding;
+            choices.push(binding);
+        }
     }
+    return choices.length === 1 ? choices[0] : undefined;
 }

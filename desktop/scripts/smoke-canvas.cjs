@@ -17,7 +17,7 @@ async function run() {
         stdin: { resolveDir: root, contents: `
             import "@/lib/localforage-storage";
             import localforage from "localforage";
-            import { commitProjectDirectory, readProjectDirectory } from "@/services/canvas-project-storage";
+            import { commitProjectDirectory, readProjectDirectory, readProjectIndex, readProjectBody } from "@/services/canvas-project-storage";
             import { scanCanvasRecycle } from "@/services/canvas-recycle";
             import { extractVideoFrame, extractVideoAudio } from "@/services/video-frame";
             import { saveComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
@@ -26,7 +26,8 @@ async function run() {
             window.check = async () => {
                 const verify = (ok, msg) => { if (!ok) throw Error(msg); };
                 const name = "test";
-                const a = { id: "a", nodes: [{ storageKey: "image:used" }] }, b = { id: "b", nodes: [] };
+                const base = { connections: [], createdAt: "test", updatedAt: "test" };
+                const a = { ...base, id: "a", title: "a", nodes: [{ id: "n", position: { x: 0, y: 0 }, storageKey: "image:used" }] }, b = { ...base, id: "b", title: "b", nodes: [] };
                 const legacy = JSON.stringify({state:{projects:[a,b]}});
                 await localforage.setItem(name, legacy);
                 const dir = await commitProjectDirectory(name, legacy, [a,b], [a,b]);
@@ -35,6 +36,24 @@ async function run() {
                 verify(loaded.state.projects[1].title === "changed", "project update");
                 const stale = await commitProjectDirectory(name, dir, [a,b], []).then(() => false, () => true);
                 verify(stale && await localforage.getItem(name) === next, "stale write");
+                const catalog = await readProjectIndex(name, next);
+                verify(catalog.projects[0].summary.nodeCount === 1 && !catalog.projects[0].nodes.length, "lazy catalog");
+                verify((await readProjectBody(name, "a")).nodes.length === 1, "full project read");
+                const oldCopies = (await localforage.keys()).filter(key => key.startsWith(name + ":archive:"));
+                verify(oldCopies.length === 1 && await localforage.getItem(oldCopies[0]) === legacy, "legacy backup");
+                const changed = catalog.projects.map(project => ({...project, title:"invalid"}));
+                const refused = await commitProjectDirectory(name, next, catalog.projects, changed).then(()=>false,()=>true);
+                verify(refused && await localforage.getItem(name) === next, "never write an empty summary");
+                const partial = JSON.stringify({layout: "projects-v1", ids: ["a", "missing", "damaged"]});
+                await localforage.setItem("partial", partial);
+                await localforage.setItem("partial:project:a", a);
+                await localforage.setItem("partial:project:damaged", {id:"damaged", recoverable:"keep"});
+                const readable = await readProjectIndex("partial", partial);
+                verify(readable.projects.length === 1 && readable.unavailable.length === 2, "isolate broken projects");
+                const retained = await commitProjectDirectory("partial", partial, readable.projects, [{...a, title:"new"}]);
+                verify(JSON.parse(retained).ids.slice().sort().join() === "a,damaged,missing", "retain unavailable keys");
+                verify((await localforage.getItem("partial:project:damaged")).recoverable === "keep", "preserve damaged records");
+                verify((await readProjectBody("partial","a")).title === "new", "update a healthy sibling");
                 const store = storeName => localforage.createInstance({name:"infinite-canvas", storeName});
                 await store("canvas_history").setItem("b", [{storageKey: "video:old"}]);
                 const images = store("image_files"), media = store("media_files");

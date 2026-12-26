@@ -1,21 +1,6 @@
-const fs = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const ts = require("../../web/node_modules/typescript");
-
-function compile(source) {
-    return ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-}
-
-function loadSource(file, stubs = {}, globals = {}) {
-    const source = fs.readFileSync(path.join(__dirname, "../../web/src", file), "utf8");
-    const module = { exports: {} };
-    Function("require", "module", "exports", ...Object.keys(globals), compile(source))(
-        (id) => Object.hasOwn(stubs, id) ? stubs[id] : require(id), module, module.exports, ...Object.values(globals));
-    return module.exports;
-}
-
+const { loadSource, stubs, canvasTypes, resource, buildNodeGenerationContext, mk, edge, mappingStubs, mapper, plan, api } = require("./canvas-harness.cjs");
 test("Dasiwa merged video requires the same video loader and soundtrack in each slot", () => {
     const { getH3PromptEnhancedReferences } = loadSource("lib/canvas/comfy-h3-references.ts");
     const conditioning = { class_type: "MiniMaxH3AudioConditioningT8", inputs: { "ref_videos.ref_video_0": ["10", 0], "ref_video_audios.ref_video_audio_0": ["10", 2] } };
@@ -56,21 +41,6 @@ test("canvas history retains manual versions when rotating automatic snapshots",
     assert.equal(history.some((entry) => entry.project.nodes.includes(11)), true);
 });
 
-const canvasTypes = loadSource("types/canvas.ts");
-const stubs = {
-    "@/types/canvas": canvasTypes,
-    "@/i18n": { default: { t: (key) => key } },
-    "@/lib/image-reference-prompt": { imageReferenceLabel: (i) => "图片" + (i + 1) },
-    "@/lib/seedance-video": { seedanceReferenceLabel: (kind, i) => kind + (i + 1), SEEDANCE_REFERENCE_LIMITS: { images: 9, videos: 3, audios: 3 } },
-    "@/lib/canvas/node-registry": { getNodeDefinition: () => undefined },
-    "@/lib/canvas/comfy-h3-references": loadSource("lib/canvas/comfy-h3-references.ts"),
-    "@/lib/image-utils": {}, "@/services/image-storage": {}, "@/services/comfy-workflow-storage": {},
-    "@/stores/use-config-store": { resolveModelRequestConfig: c => c, resolveModelWorkflowId: c => c.workflowId },
-};
-const resource = loadSource("lib/canvas/canvas-resource-references.ts", stubs);
-const { buildNodeGenerationContext } = loadSource("components/canvas/canvas-node-generation.ts", { ...stubs, "@/lib/canvas/canvas-resource-references": resource });
-const mk = (id, type, y = 0) => ({ id, title: id, type, position: { x: 0, y }, metadata: { content: id, generationMode: "video" } });
-const edge = (fromNodeId, toNodeId) => ({ fromNodeId, toNodeId });
 test("video inputs follow incoming config and connection order; text @ survives movement and fails on disconnect", () => {
     const nodes = [mk("a","image",120), mk("b","image"), mk("c","config"), mk("v","video"), mk("t","text")];
     nodes[4].metadata.content = "use @[node:b]";
@@ -146,7 +116,7 @@ test("a truncated MP4 cannot be stored even when its initial boxes are intact", 
 test("saving a failed delivery again completes only its own task; history can dismiss a failed transfer", async () => {
     const task = { id:"task", status:"failed" };
     const registry = {
-        tasks:[task],
+        tasks:[task], checkpointVideo:() => {},
         setTaskStatus(id, status) { assert.equal(id, task.id); task.status = status; },
     };
     const delivery = loadSource("stores/canvas/canvas-video-delivery.ts", {
@@ -158,7 +128,7 @@ test("saving a failed delivery again completes only its own task; history can di
         "@/stores/use-generation-task-store": { useGenerationTaskStore: { getState: () => registry } },
         "@/services/api/video": { storeGeneratedVideo: async () => ({ storageKey:"video:new" }) },
         "@/lib/canvas/canvas-node-factory": {}, "@/lib/canvas/video-node-result": {},
-        "@/services/api/comfy-workflow": {}, "./use-canvas-store": {},
+        "@/services/api/comfy-workflow": {}, "./use-canvas-store": { confirmVideoCommit:async()=>true }, "@/services/file-storage": {},
     });
     const key = delivery.videoDeliveryKey("p","v");
     const current = () => delivery.useVideoDeliveries.getState()[key];
@@ -181,18 +151,6 @@ test("saving a failed delivery again completes only its own task; history can di
     assert.equal(current(), undefined);
 });
 
-const mappingStubs = {
-    ...stubs,
-    "@/lib/canvas/comfy-workflow-bindings": loadSource("lib/canvas/comfy-workflow-bindings.ts"),
-    "@/lib/canvas/video-preset-size": loadSource("lib/canvas/video-preset-size.ts"),
-    "@/lib/desktop-runtime": { isLocalMediaTarget: () => false },
-    "./auth-headers": { bearerAuthHeaders: () => ({}) },
-};
-const mapper = loadSource("lib/canvas/comfy-workflow-mapping.ts", mappingStubs);
-mappingStubs["@/lib/canvas/comfy-workflow-mapping"] = mapper;
-const plan = loadSource("lib/canvas/comfy-reference-plan.ts", mappingStubs);
-mappingStubs["@/lib/canvas/comfy-reference-plan"] = plan;
-const api = loadSource("services/api/comfy-workflow.ts", { ...mappingStubs, axios: {} });
 
 test("detect outputs independently of loaders; follow positive text, not the sampler wire", () => {
     const graph = {
@@ -382,9 +340,9 @@ test("import diagnosis isolates branches, rejects cycles, and reports broken bin
 });
 
 test("offscreen references retain order; render lookups cache by graph, not across edits", () => {
-    const gen = loadSource("components/canvas/canvas-node-generation.ts", { ...stubs, "@/lib/canvas/canvas-resource-references": resource });
+    const gen = loadSource("lib/canvas/canvas-node-generation.ts", { ...stubs, "@/lib/canvas/canvas-resource-references": resource });
     const { createCanvasRenderIndex } = loadSource("lib/canvas/canvas-render-index.ts", {
-        "@/components/canvas/canvas-node-generation": gen,
+        "@/lib/canvas/canvas-node-generation": gen,
         "@/lib/canvas/canvas-resource-references": resource,
     });
     const video = mk("v","video");
@@ -721,6 +679,42 @@ function taskTestStore(archive) {
     });
 }
 
+test("a generation session keeps same-named project nodes isolated and does not cancel a committing video", async () => {
+    const tasks = taskTestStore(new Map());
+    const events = [];
+    const session = loadSource("stores/canvas/generation-session.ts", {
+        ...stubs,
+        "@/stores/use-generation-task-store": tasks,
+        "./canvas-video-delivery": { deliverVideoNodes: id => events.push(id) },
+    });
+    const start = projectId => {
+        const owner = session.createGenerationSession(projectId, id => mk(id, "video"), () => {});
+        const controller = owner.startGenerationRequest("v", "v");
+        return { owner, controller, task: owner.taskIds.get(controller) };
+    };
+    const a = start("a");
+    const b = start("b");
+    await Promise.resolve();
+    const registry = tasks.useGenerationTaskStore.getState();
+    registry.checkpointVideo(b.task, { storageKey: "video:ready" });
+    tasks.stopRegisteredGeneration(b.task);
+    assert.ok(!b.controller.signal.aborted);
+    a.owner.stopGenerationByRunningId("v");
+    assert.ok(a.controller.signal.aborted);
+    assert.deepEqual(events, ["a"]);
+    a.owner.finishGenerationController(a.controller);
+    registry.checkpointVideo(b.task);
+    b.owner.finishGenerationController(b.controller);
+    assert.deepEqual(tasks.useGenerationTaskStore.getState().tasks.map(t => [t.projectId, t.status]), [["b", "completed"], ["a", "canceled"]]);
+    const c = start("c");
+    await Promise.resolve();
+    registry.setTaskStatus(c.task, "unconfirmed");
+    c.owner.finishGenerationController(c.controller, "failed");
+    assert.equal(tasks.useGenerationTaskStore.getState().tasks[0].status, "unconfirmed");
+    tasks.stopRegisteredGeneration(c.task);
+    assert.ok(!c.controller.signal.aborted);
+});
+
 test("archive pages preserve every task, keep active and unresolved work, and tolerate storage failure",async()=>{
     const pages=new Map();
     let unavailable=true;
@@ -746,7 +740,7 @@ test("archive pages preserve every task, keep active and unresolved work, and to
     assert.equal(new Set(all.map(r=>r.id)).size,all.length);
 });
 
-function deliveryFixture() {
+function deliveryFixture(committed = true) {
     const tasks=taskTestStore(new Map());
     const store=tasks.useGenerationTaskStore;
     const project={id:"p",nodes:[{id:"v",position:{x:1,y:2},width:300,metadata:{storageKey:"video:new"}}]};
@@ -755,14 +749,15 @@ function deliveryFixture() {
         ...stubs, zustand:require("../../web/node_modules/zustand"),
         "@/stores/use-generation-task-store":tasks,
         "@/services/api/video":{storeGeneratedVideo:async({blob})=>({storageKey:"video:"+await blob.text()})},
-        "@/lib/canvas/canvas-node-factory":{createCanvasNode:(type,position,metadata)=>({type,position,metadata,id:"copy"}), videoMetadata:v=>v},
+        "@/lib/canvas/canvas-node-factory":{createCanvasNode:(type,position,metadata)=>({type,position,metadata,id:"copy"}), videoMetadata:v=>({...v,status:"success"})},
         "@/lib/canvas/video-node-result":{},
         "@/services/api/comfy-workflow":{recoverComfyVideo:async(c,id,job)=>{
             assert.equal(id,"workflow");
             assert.deepEqual(job,originalJob);
             return {download:async()=>new Blob(["original"])};
         }},
-        "./use-canvas-store":{useCanvasStore:{getState:()=>({openProject:()=>project,updateProject:(_,patch)=>Object.assign(project,patch)})}},
+        "@/services/file-storage":{resolveMediaUrl:async key=>"blob:"+key},
+        "./use-canvas-store":{confirmVideoCommit:async()=>committed,useCanvasStore:{getState:()=>({openProject:()=>project,updateProject:(_,patch)=>Object.assign(project,patch)})}},
     });
     return {store,delivery,project,originalJob,tasks};
 }
@@ -799,4 +794,23 @@ test("backfill and recover an older job to its own node without overwriting a re
     assert.equal(store.getState().tasks[0].resultNodeId,"copy");
     assert.equal(store.getState().tasks[0].status,"completed");
     await assert.rejects(delivery.recoverSeparateVideo({...prior,backendId:"other"},{}),/无法确认/);
+});
+
+test("a failed canvas write checkpoints the exact file and recovers once without submitting again", async () => {
+    const first = deliveryFixture(false);
+    first.store.setState({ tasks: [{ id: "prior", projectId: "p", resultNodeId: "v", status: "running" }] });
+    const transfer = first.delivery.createVideoDelivery("p", "v", () => {}, "prior");
+    const video = { storageKey: "video:downloaded", url: "blob:private", bytes: 3, mimeType: "video/mp4" };
+    assert.equal(await transfer.succeed(video), false);
+    const saved = JSON.parse(JSON.stringify(first.store.getState().tasks[0]));
+    assert.equal(saved.status, "unconfirmed");
+    assert.equal(saved.localVideo.storageKey, video.storageKey);
+    assert.ok(!JSON.stringify(saved).includes("blob:private"));
+    const fresh = deliveryFixture();
+    fresh.store.setState({ tasks: [saved] });
+    await fresh.delivery.recoverRecordedVideo(saved, {});
+    await fresh.delivery.recoverRecordedVideo(saved, {});
+    assert.deepEqual(fresh.project.nodes.map(n => n.metadata.storageKey), ["video:new", "video:downloaded"]);
+    assert.equal(fresh.store.getState().tasks[0].status, "completed");
+    assert.equal(fresh.store.getState().tasks[0].localVideo, undefined);
 });

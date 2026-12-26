@@ -115,7 +115,7 @@ type ConfigStore = {
     configTab: ConfigTabKey;
     shouldPromptContinue: boolean;
     updateConfig: <K extends keyof AiConfig>(key: K, value: AiConfig[K]) => void;
-    isAiConfigReady: (config: AiConfig, model: string) => boolean;
+    isAiConfigReady: (config: AiConfig, model: string, capability?: ModelCapability) => boolean;
     openConfigDialog: (shouldPromptContinue?: boolean, tab?: ConfigTabKey) => void;
     setConfigDialogOpen: (isOpen: boolean) => void;
     clearPromptContinue: () => void;
@@ -137,7 +137,9 @@ export function guessCapability(name: string): ModelCapability {
 function findChannelModel(config: AiConfig, value: string): { channel: ModelChannel; model: ChannelModel } | null {
     const decoded = decodeChannelModel(value);
     const name = decoded?.model || value;
-    const channel = decoded ? config.channels.find((item) => item.id === decoded.channelId) : config.channels.find((item) => item.models.some((model) => model.name === name));
+    const candidates = config.channels.filter((item) => decoded ? item.id === decoded.channelId : item.models.some((model) => model.name === name));
+    if (candidates.length !== 1) return null;
+    const channel = candidates[0];
     const model = channel?.models.find((item) => item.name === name);
     return channel && model ? { channel, model } : null;
 }
@@ -154,7 +156,8 @@ export function modelMatchesCapability(config: AiConfig, value: string, capabili
 export function resolveModelForCapability(config: AiConfig, currentModel: string | undefined, capability: ModelCapability) {
     const defaultModel = capability === "image" ? config.imageModel : capability === "video" ? config.videoModel : capability === "audio" ? config.audioModel : config.textModel;
     const fallbackModel = capability === "image" ? defaultConfig.imageModel : capability === "video" ? defaultConfig.videoModel : capability === "audio" ? defaultConfig.audioModel : defaultConfig.textModel;
-    if (currentModel && modelMatchesCapability(config, currentModel, capability)) return currentModel;
+    // Keep an orphaned selection visible but unusable. Never silently reroute a saved node.
+    if (currentModel && (!findChannelModel(config, currentModel) || modelMatchesCapability(config, currentModel, capability))) return currentModel;
     if (defaultModel && modelMatchesCapability(config, defaultModel, capability)) return defaultModel;
     return fallbackModel;
 }
@@ -168,8 +171,10 @@ export function resolveModelWorkflowId(config: AiConfig, value: string) {
     return findChannelModel(config, value)?.model.workflowId?.trim() || "";
 }
 
-function isAiConfigReady(config: AiConfig, model: string) {
-    const channel = resolveModelChannel(config, model);
+function isAiConfigReady(config: AiConfig, model: string, capability?: ModelCapability) {
+    const match = findChannelModel(config, model);
+    if (!match || (capability && match.model.capability !== capability)) return false;
+    const { channel } = match;
     return Boolean(model.trim() && channel.baseUrl.trim() && (!channelRequiresApiKey(channel) || channel.apiKey.trim()));
 }
 
@@ -187,7 +192,7 @@ export const useConfigStore = create<ConfigStore>()(
                         [key]: value,
                     },
                 })),
-            isAiConfigReady: (config, model) => isAiConfigReady(config, model),
+            isAiConfigReady,
             openConfigDialog: (shouldPromptContinue = false, configTab = "channels") => set({ isConfigOpen: true, shouldPromptContinue, configTab }),
             setConfigDialogOpen: (isConfigOpen) => set({ isConfigOpen }),
             clearPromptContinue: () => set({ shouldPromptContinue: false }),
@@ -282,7 +287,8 @@ export function modelOptionName(value: string) {
     return decodeChannelModel(value)?.model || value;
 }
 
-export function modelOptionLabel(config: AiConfig, value: string) {
+export function modelOptionLabel(config: AiConfig, value: string, capability?: ModelCapability) {
+    if (value && (!findChannelModel(config, value) || !modelMatchesCapability(config, value, capability))) return modelOptionName(value) + "（请重新选择渠道）";
     const decoded = decodeChannelModel(value);
     if (!decoded) return value;
     const channel = config.channels.find((item) => item.id === decoded.channelId);
@@ -301,19 +307,21 @@ export function normalizeModelOptionValue(value: string | undefined, channels: M
         const channel = channels.find((item) => item.id === decoded.channelId);
         return channel && channel.models.some((item) => item.name === decoded.model) ? model : "";
     }
-    const channel = channels.find((item) => item.models.some((entry) => entry.name === model)) || channels[0];
-    return channel && channel.models.some((item) => item.name === model) ? encodeChannelModel(channel.id, model) : model;
+    const matches = channels.filter((item) => item.models.some((entry) => entry.name === model));
+    return matches.length === 1 ? encodeChannelModel(matches[0].id, model) : model;
 }
 
-export function resolveModelChannel(config: AiConfig, value: string) {
-    const decoded = decodeChannelModel(value);
-    const model = decoded?.model || value;
-    const matched = decoded ? config.channels.find((channel) => channel.id === decoded.channelId) : config.channels.find((channel) => channel.models.some((item) => item.name === model));
-    return matched || config.channels[0] || createModelChannel({ id: "default", name: i18n.t("config.channels.defaultName"), baseUrl: config.baseUrl, apiKey: config.apiKey, apiFormat: config.apiFormat, models: config.models.map(modelOptionName).map((name) => ({ name, capability: guessCapability(name) })) });
+export function resolveModelChannel(config: AiConfig, value: string): ModelChannel {
+    const match = findChannelModel(config, value);
+    if (!match) throw new Error("原渠道或模型已失效或存在同名渠道，请重新选择模型。");
+    return match.channel;
 }
 
-export function resolveModelRequestConfig(config: AiConfig, value: string) {
-    const channel = resolveModelChannel(config, value);
+export function resolveModelRequestConfig(config: AiConfig, value: string, capability?: ModelCapability) {
+    const match = findChannelModel(config, value);
+    if (capability && match?.model.capability !== capability) throw new Error("原渠道或模型已失效、重名或类型不符，已阻止提交。请重新选择模型。");
+    // Settings panels also read this projection while a model is being edited.
+    const channel = match?.channel ?? { baseUrl: "", apiKey: "", apiFormat: "openai" as const, serviceType: "api" as const };
     return {
         ...config,
         model: modelOptionName(value || config.model),

@@ -1,15 +1,17 @@
-import { buildNodeGenerationContext, buildNodeGenerationInputs, type NodeGenerationContext, type NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
+import { buildNodeGenerationContext, buildNodeGenerationInputs, type NodeGenerationContext, type NodeGenerationInput } from "@/lib/canvas/canvas-node-generation";
 import type { CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
 import i18n from "@/i18n";
 import { buildImageReferencePromptText, imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
-import { planWorkflowReferences, type WorkflowReferenceRoute } from "@/lib/canvas/comfy-reference-plan";
+import type { WorkflowReferenceRoute } from "@/lib/canvas/comfy-reference-plan";
+import { compileWorkflowPlan } from "@/lib/canvas/comfy-execution-plan";
 import { validatePictureReferences, validateWorkflowMapping } from "@/lib/canvas/comfy-workflow-mapping";
 import { writesVideoInPlace } from "@/lib/canvas/video-node-result";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import { buildGenerationConfig, getGenerationCount } from "@/lib/canvas/canvas-generation-helpers";
 import { videoInputWarnings, videoRequestSettings } from "@/services/api/video";
+import { comfyImageSettings } from "@/services/api/image";
 import { modelOptionLabel, resolveModelChannel, resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
 
@@ -40,8 +42,11 @@ export type CanvasGenerationPreviewData = {
 
 export function canvasWorkflowRevision(config: AiConfig, updatedAt: string | undefined, source?: CanvasNodeData) {
     const image = source?.type === CanvasNodeType.Image ? source.metadata : undefined;
+    const channel = resolveModelChannel(config, config.model);
     return JSON.stringify([resolveModelWorkflowId(config, config.model), updatedAt, config.model, config.size, config.videoSeconds, config.vquality,
-        config.quality, config.count, image?.storageKey ?? image?.content]);
+        config.systemPrompt, channel.id, channel.serviceType, channel.baseUrl, channel.apiFormat,
+        config.videoGenerateAudio, config.videoWatermark, config.audioFormat, config.audioSpeed,
+        config.audioVoice, config.audioInstructions, config.background, config.quality, config.count, image?.storageKey ?? image?.content]);
 }
 
 export async function buildCanvasGenerationPreview({
@@ -99,7 +104,8 @@ export async function buildCanvasGenerationPreview({
         };
     });
     const referenceImages = combined.map((input) => input.image).filter((image): image is NonNullable<NodeGenerationInput["image"]> => Boolean(image));
-    const finalPrompt = mode === "image" ? buildImageReferencePromptText(context.prompt, referenceImages) : context.prompt;
+    let finalPrompt = mode === "image" ? buildImageReferencePromptText(context.prompt, referenceImages) : context.prompt;
+    let imageSize: string | undefined;
     const channel = resolveModelChannel(config, generationConfig.model);
     const workflow = preset
         ? {
@@ -122,7 +128,15 @@ export async function buildCanvasGenerationPreview({
             if ((mode !== "video" && (counts.video || counts.audio)) || (mode === "audio" && counts.image)) {
                 throw new Error(i18n.t("canvas.generationPreview.unsupportedMedia"));
             }
-            const { routes } = planWorkflowReferences(preset.workflow, preset.mapping, counts);
+            const imageSettings = mode === "image" ? comfyImageSettings(generationConfig, finalPrompt) : undefined;
+            if (imageSettings) {
+                finalPrompt = imageSettings.prompt;
+                imageSize = imageSettings.params.size;
+            }
+            const params = mode === "video"
+                ? { ratio: generationConfig.size, seconds: Number(generationConfig.videoSeconds), resolution: videoRequestSettings(generationConfig).resolution }
+                : imageSettings?.params ?? {};
+            const { routes } = compileWorkflowPlan(preset, counts, finalPrompt, params);
             const indexes = { image: 0, video: 0, audio: 0 };
             for (const item of references) {
                 if (item.type === "text") continue;
@@ -136,6 +150,8 @@ export async function buildCanvasGenerationPreview({
     const output = preset?.workflow[preset.mapping.outputNodeId];
     const hasAudio = output?.class_type === "VHS_VideoCombine" ? Array.isArray(output.inputs.audio) : undefined;
     const parameters = previewParameters(mode, generationConfig, hasAudio);
+    if (imageSize) parameters[1].value = imageSize;
+    if (mode === "video" && preset?.mapping.fixedDuration && !preset.mapping.duration) parameters[0].value = "使用工作流固定时长";
     return {
         nodeId,
         mode,
@@ -147,8 +163,8 @@ export async function buildCanvasGenerationPreview({
         outputDescription: outputDescription(sourceNode, mode),
         workflow,
         warnings,
-        confirmedReferences: mode === "video" || preset ? context : undefined,
-        workflowRevision: mode === "video" || preset ? canvasWorkflowRevision(generationConfig, preset?.updatedAt, sourceNode) : undefined,
+        confirmedReferences: mode === "text" ? undefined : context,
+        workflowRevision: mode === "text" ? undefined : canvasWorkflowRevision(generationConfig, preset?.updatedAt, sourceNode),
     };
 }
 

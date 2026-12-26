@@ -2,10 +2,9 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { useMemo, useState } from "react";
 import { useEffectiveConfig } from "@/stores/use-config-store";
-import { recoverSeparateVideo, recoverTaskVideo } from "@/stores/canvas/canvas-video-delivery";
-import type { CanvasNodeData } from "@/types/canvas";
+import { recoverRecordedVideo } from "@/stores/canvas/canvas-video-delivery";
 import { readTaskArchive, stopRegisteredGeneration, useGenerationTaskStore, type GenerationTask, type TaskArchive } from "@/stores/use-generation-task-store";
-import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
+import { loadCanvasProject, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 
 export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
     const { t } = useTranslation();
@@ -15,7 +14,7 @@ export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
     const [open, setOpen] = useState(false);
     const older = archive ? archive.older : archiveHead;
     const projectMap = useMemo(() => new Map((open ? projects : []).map(project =>
-        [project.id, { title: project.title, nodes: new Map(project.nodes.map(node => [node.id, node])) }])), [open, projects]);
+        [project.id, { title: project.title, summary: project.summary, nodes: new Map(project.nodes.map(node => [node.id, node])) }])), [open, projects]);
     const config = useEffectiveConfig();
     const [recovering, setRecovering] = useState(false);
     const [error, setError] = useState("");
@@ -26,12 +25,12 @@ export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
         catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
         finally { setRecovering(false); }
     };
-    const recover = async (task: GenerationTask, node?: CanvasNodeData) => {
+    const recover = async (task: GenerationTask) => {
         setRecovering(true);
         setError("");
         try {
-            if (node) await recoverTaskVideo(task.projectId, node, config);
-            else await recoverSeparateVideo(task, config);
+            await loadCanvasProject(task.projectId);
+            await recoverRecordedVideo(task, config);
         }
         catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
         finally { setRecovering(false); }
@@ -50,10 +49,11 @@ export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
                 const active = task.status === "queued" || task.status === "running";
                 const node = task.resultNodeId ? project?.nodes.get(task.resultNodeId) : undefined;
                 const result = !active && task.backendId && node?.metadata?.comfyVideoJob?.promptId === task.backendId ? node : undefined;
-                const recoverable = project && !active && (result
-                    ? task.status === "unconfirmed" || !result.metadata?.storageKey || result.metadata.missingMedia || result.metadata.status === "error"
-                    : !!task.videoRecovery);
-                const inPlace = result?.metadata?.videoRetry ? result : undefined;
+                const alreadySaved = task.status === "completed" && project?.summary &&
+                    (project.summary.savedVideoTaskIds?.includes(task.id) ?? true);
+                const recoverable = project && !active && !alreadySaved && (task.localVideo || task.videoRecovery);
+                const inPlace = result?.metadata?.videoRetry && (!result.metadata.videoRetry.taskId || result.metadata.videoRetry.taskId === task.id);
+                const complete = result?.metadata?.storageKey && !result.metadata.missingMedia && result.metadata.status === "success";
                 return <li key={task.id} className="flex flex-wrap justify-between gap-2 border-b py-2 text-sm">
                 <div>
                     <p>{task.title} · {t(`canvas.taskCenter.status.${task.status}`)}</p>
@@ -61,9 +61,9 @@ export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
                 </div>
                 <div className="flex gap-2">
                     {project ? <Link className="underline" to={`/canvas/${encodeURIComponent(task.projectId)}?nodeId=${encodeURIComponent(task.resultNodeId || task.runningNodeId)}`}>{project.title}</Link> : null}
-                    {active ? <button className="underline" type="button" onClick={() => stopRegisteredGeneration(task.id)}>{t("canvas.taskCenter.cancel")}</button> : null}
-                    {recoverable && (inPlace || task.videoRecovery) && <button disabled={recovering} className="underline" type="button"
-                        onClick={() => void recover(task, inPlace)}>{t(inPlace ? "canvas.videoRecover" : "canvas.recoverSeparate")}</button>}
+                    {active && !task.localVideo ? <button className="underline" type="button" onClick={() => stopRegisteredGeneration(task.id)}>{t("canvas.taskCenter.cancel")}</button> : null}
+                    {recoverable && (!complete || task.status === "unconfirmed") && <button disabled={recovering} className="underline" type="button"
+                        onClick={() => void recover(task)}>{t(inPlace || project.summary || task.localVideo ? "canvas.videoRecover" : "canvas.recoverSeparate")}</button>}
                 </div>
             </li>})}
         </ul>

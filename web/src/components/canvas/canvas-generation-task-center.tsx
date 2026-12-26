@@ -1,4 +1,4 @@
-import { Badge, Button, Drawer, Empty, Tag, Tooltip } from "antd";
+import { Badge, Button, Drawer, Empty, Popconfirm, Tag, Tooltip } from "antd";
 import { CheckCircle2, CircleStop, Clock3, Focus, ListTodo, LoaderCircle, RefreshCw, Trash2, XCircle } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -54,13 +54,20 @@ export function CanvasGenerationTaskCenter({
                                     <div className="flex shrink-0 gap-1">
                                         <Tooltip title={t("canvas.taskCenter.focus")}><Button type="text" size="small" icon={<Focus className="size-4" />} onClick={() => (onFocus(task.resultNodeId || task.runningNodeId), setOpen(false))} /></Tooltip>
                                         {task.status === "queued" || task.status === "running" ? (
-                                            <Tooltip title={t("canvas.taskCenter.cancel")}><Button type="text" danger size="small" icon={<CircleStop className="size-4" />} onClick={() => onCancel(task.id)} /></Tooltip>
+                                            task.localVideo ? <span>{t("canvas.saving")}</span> : <Tooltip title={t("canvas.taskCenter.cancel")}><Button type="text" danger size="small" icon={<CircleStop className="size-4" />} onClick={() => onCancel(task.id)} /></Tooltip>
                                         ) : (
                                             <>
+                                                {task.status === "unconfirmed" && (task.videoRecovery || task.localVideo) && onRetry && (
+                                                    <Button type="text" size="small" onClick={() => onRetry(task.resultNodeId || task.originNodeId, task.id)}>找回成片</Button>
+                                                )}
                                                 {task.status === "failed" && onRetry ? (
                                                     <Tooltip title={t("canvas.taskCenter.retry")}><Button type="text" size="small" icon={<RefreshCw className="size-4" />} onClick={() => onRetry(task.resultNodeId || task.originNodeId, task.id)} /></Tooltip>
                                                 ) : null}
-                                                <Tooltip title={t("common.delete")}><Button type="text" size="small" icon={<Trash2 className="size-4" />} onClick={() => removeTask(task.id)} /></Tooltip>
+                                                {task.status === "unconfirmed" ? (
+                                                    <Popconfirm title="移除此任务的找回记录？" description="不会取消后端任务，也不会删除成片。移除后不能再从任务列表找回。" onConfirm={() => removeTask(task.id)}>
+                                                        <Button aria-label={t("common.delete")} type="text" size="small" icon={<Trash2 className="size-4" />} />
+                                                    </Popconfirm>
+                                                ) : isFinished(task) && <Tooltip title={t("common.delete")}><Button type="text" size="small" icon={<Trash2 className="size-4" />} onClick={() => removeTask(task.id)} /></Tooltip>}
                                             </>
                                         )}
                                     </div>
@@ -75,7 +82,7 @@ export function CanvasGenerationTaskCenter({
 }
 
 function isFinished(task: GenerationTask) {
-    return task.status !== "queued" && task.status !== "running";
+    return task.status !== "queued" && task.status !== "running" && task.status !== "unconfirmed";
 }
 
 function TaskIcon({ task }: { task: GenerationTask }) {

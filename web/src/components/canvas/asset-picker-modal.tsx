@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 
 import { cn } from "@/lib/utils";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
+import { useAssetMedia } from "@/hooks/use-asset-media";
 
 export type InsertAssetPayload =
     | { kind: "text"; content: string; title: string }
@@ -32,13 +33,19 @@ const PAGE_SIZE = 8;
 
 const kindOptions = ["all", "text", "image", "video", "audio"];
 
-function PickerCard({ title, kind, cover, videoUrl, onClick }: { title: string; kind: string; cover: string; videoUrl?: string; onClick: () => void }) {
+function PickerCard({ source, onInsert }: { source: Asset; onInsert: (asset: Asset) => void }) {
     const { t } = useTranslation();
+    const { asset, ready, missing } = useAssetMedia(source);
+    const { title, kind } = asset;
+    const cover = asset.coverUrl || (asset.kind === "image" ? asset.data.dataUrl : "");
+    const videoUrl = asset.kind === "video" ? asset.data.url : undefined;
     return (
         <button
             type="button"
             className="group relative cursor-pointer overflow-hidden rounded-lg border border-stone-200 bg-white text-left transition hover:border-stone-400 hover:shadow-md dark:border-stone-700 dark:bg-stone-900 dark:hover:border-stone-500"
-            onClick={onClick}
+            disabled={!ready}
+            title={missing ? t("assets.storageError") : undefined}
+            onClick={() => onInsert(asset)}
         >
             {cover ? (
                 <img src={cover} alt={title} className="aspect-[4/3] w-full object-cover" />
@@ -128,14 +135,7 @@ function MyAssetsTab({ onInsert }: { onInsert: (payload: InsertAssetPayload) => 
             {visible.length ? (
                 <div className="grid grid-cols-4 gap-3">
                     {visible.map((asset) => (
-                        <PickerCard
-                            key={asset.id}
-                            title={asset.title}
-                            kind={asset.kind}
-                            cover={asset.coverUrl || (asset.kind === "image" ? asset.data.dataUrl : "")}
-                            videoUrl={asset.kind === "video" ? asset.data.url : undefined}
-                            onClick={() => handleInsert(asset)}
-                        />
+                        <PickerCard key={asset.id} source={asset} onInsert={handleInsert} />
                     ))}
                 </div>
             ) : (

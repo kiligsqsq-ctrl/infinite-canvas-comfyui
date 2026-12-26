@@ -6,29 +6,28 @@ import { createZip } from "@/lib/zip";
 import { getMediaBlob } from "@/services/file-storage";
 import { getImageBlob } from "@/services/image-storage";
 import type { CanvasExportAsset, CanvasExportFile } from "@/types/canvas-export";
-import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
+import { loadCanvasProject, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
 export async function exportCanvasProjects(projects: CanvasProject[], fileName = i18n.t("canvas.export.defaultProjectName")) {
-    const zipFiles: { name: string; data: BlobPart }[] = [];
-    const exportedProjects = await Promise.all(
-        projects.map(async (project) => {
+    async function* entries() {
+        const exportedProjects: CanvasExportFile["projects"] = [];
+        for (const entry of projects) {
+            const project = entry.summary ? await loadCanvasProject(entry.id) : entry;
             const files: CanvasExportAsset[] = [];
-            await Promise.all(
-                canvasMediaKeys(project).map(async (storageKey) => {
-                    const blob = storageKey.startsWith("image:") ? await getImageBlob(storageKey) : await getMediaBlob(storageKey);
-                    if (!blob?.size) throw new MissingCanvasMediaError(storageKey);
-                    const path = `projects/${project.id}/files/${safeFileName(storageKey)}.${fileExtension(blob.type, storageKey)}`;
-                    files.push({ storageKey, path, mimeType: blob.type || "application/octet-stream", bytes: blob.size });
-                    zipFiles.push({ name: path, data: blob });
-                }),
-            );
-            return { project, files };
-        }),
-    );
-
-    const data: CanvasExportFile = { app: "infinite-canvas", version: 3, exportedAt: new Date().toISOString(), projects: exportedProjects };
-    const zip = await createZip([{ name: "projects.json", data: JSON.stringify(data, null, 2) }, ...zipFiles]);
+            for (const storageKey of canvasMediaKeys(project)) {
+                const blob = storageKey.startsWith("image:") ? await getImageBlob(storageKey) : await getMediaBlob(storageKey);
+                if (!blob?.size) throw new MissingCanvasMediaError(storageKey);
+                const path = `projects/${safeFileName(project.id)}/files/${safeFileName(storageKey)}.${fileExtension(blob.type, storageKey)}`;
+                files.push({ storageKey, path, mimeType: blob.type || "application/octet-stream", bytes: blob.size });
+                yield { name: path, data: blob };
+            }
+            exportedProjects.push({ project, files });
+        }
+        const data: CanvasExportFile = { app: "infinite-canvas", version: 3, exportedAt: new Date().toISOString(), projects: exportedProjects };
+        yield { name: "projects.json", data: JSON.stringify(data) };
+    }
+    const zip = await createZip(entries());
     saveAs(zip, `${safeFileName(fileName)}.zip`);
 }
 

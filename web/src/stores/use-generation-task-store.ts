@@ -5,6 +5,7 @@ import { createJSONStorage, persist } from "zustand/middleware";
 import { localForageStorage, primaryLocalForageStorage } from "@/lib/localforage-storage";
 import type { CanvasGenerationMode, CanvasNodeData } from "@/types/canvas";
 import type { ComfyVideoJob } from "@/services/api/comfy-workflow";
+import type { UploadedFile } from "@/services/file-storage";
 
 export type GenerationTaskStatus = "queued" | "running" | "completed" | "failed" | "canceled" | "unconfirmed";
 const runtimeStops = new Map<string, () => void>();
@@ -27,6 +28,7 @@ export type GenerationTask = {
     resultNodeId?: string;
     backendId?: string;
     videoRecovery?: VideoRecovery;
+    localVideo?: Omit<UploadedFile, "url">;
 };
 
 type GenerationTaskStore = {
@@ -35,10 +37,13 @@ type GenerationTaskStore = {
     beginTask: (input: Pick<GenerationTask, "projectId" | "runningNodeId" | "originNodeId" | "title" | "mode">) => string;
     setTaskStatus: (id: string, status: GenerationTaskStatus) => void;
     setTaskOutput: (id: string, resultNodeId: string, recovery?: VideoRecovery) => void;
+    checkpointVideo: (id: string, video?: UploadedFile) => void;
     removeTask: (id: string) => void;
     clearFinished: (projectId: string) => void;
 };
 
+let taskHistoryReady = false;
+let changedDuringLoad = false;
 export const useGenerationTaskStore = create<GenerationTaskStore>()(
     persist(
         (set) => ({
@@ -55,18 +60,41 @@ export const useGenerationTaskStore = create<GenerationTaskStore>()(
                     ...task, resultNodeId, ...(recovery && { backendId: recovery.job.promptId, videoRecovery: recovery }),
                 } : task),
             })),
+            checkpointVideo: (id, video) => set(state => ({
+                tasks: state.tasks.map(task => task.id === id ? {
+                    ...task, localVideo: video && { storageKey: video.storageKey, mimeType: video.mimeType, bytes: video.bytes,
+                        width: video.width, height: video.height, durationMs: video.durationMs },
+                } : task),
+            })),
             removeTask: (id) => set((state) => ({ tasks: state.tasks.filter((task) => task.id !== id) })),
-            clearFinished: (projectId) => set((state) => ({ tasks: state.tasks.filter((task) => task.projectId !== projectId || task.status === "queued" || task.status === "running") })),
+            clearFinished: (projectId) => set((state) => ({ tasks: state.tasks.filter((task) => task.projectId !== projectId || task.status === "queued" || task.status === "running" || task.status === "unconfirmed") })),
         }),
         {
             name: "infinite-canvas:generation_tasks",
-            storage: createJSONStorage(() => localForageStorage),
+            storage: createJSONStorage(() => ({
+                ...localForageStorage,
+                setItem(name, value) {
+                    if (taskHistoryReady) return localForageStorage.setItem(name, value);
+                    changedDuringLoad = true;
+                },
+            })),
+            onRehydrateStorage: () => {
+                taskHistoryReady = false;
+                return (_state, error) => {
+                    if (error) return;
+                    taskHistoryReady = true;
+                    if (changedDuringLoad) {
+                        changedDuringLoad = false;
+                        queueMicrotask(() => useGenerationTaskStore.setState({ tasks: useGenerationTaskStore.getState().tasks }));
+                    }
+                };
+            },
             merge: (persisted, current) => {
                 const started = new Set(current.tasks.map(task => task.id));
                 const tasks = ((persisted as Partial<GenerationTaskStore> | undefined)?.tasks || []).filter(task => !started.has(task.id)).map((task) =>
                     task.status === "queued" || task.status === "running" ? { ...task, status: "unconfirmed" as const, updatedAt: new Date().toISOString() } : task,
                 );
-                return { ...current, ...(persisted as Partial<GenerationTaskStore>), tasks: [...current.tasks, ...tasks] };
+                return { ...current, archiveHead: (persisted as Partial<GenerationTaskStore> | undefined)?.archiveHead, tasks: [...current.tasks, ...tasks] };
             },
         },
     ),

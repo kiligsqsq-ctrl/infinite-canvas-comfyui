@@ -5,6 +5,18 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## v0.6.3 local stability changes
+
+- **References and retries:** Restore a red history entry over a blue batch primary, reopen the project and compare the node, mention preview, receipt and actual ComfyUI inputs. Reordered or replaced files, deleted channels and reclassified models must not silently reroute a retry.
+- **Workflow mapping:** Run H3 with and without enhancement. Compare both stages for image order, video/audio pairing, independent audio and unused inputs. Check 0.4/0.9 MP, custom dimensions, 5/10/15 seconds, longer durations and the original upscaling path. For other workflows verify frame-based timing against the output FPS and explicitly opt in to a fixed duration when needed.
+- **Long jobs:** Start jobs in two projects, cancel one, disconnect during submission, refresh or simulate a failed save after download. Recovery must prefer the original local file, avoid resubmission and leave any replacement intact. Check final output selection when previews or multiple candidates exist.
+- **Storage and assets:** On a backed-up test profile, upgrade older data. Save history, pin and export unopened projects. Verify nodes and edges. Simulate a broken project and a write failure on test data only. Check scrolling, bookmarking and reinserting media from a large library.
+- **Portable backups:** Use dummy credentials to transfer settings and complete workflows to a clean profile. Test ID collisions, old config warnings and cancel vs. save in the mapper. Try older ZIPs, missing files, bad checksums and duplicate paths; failed imports must leave existing data intact.
+
+Isolated fixtures and mock endpoints do not replace a sustained test of ComfyUI, GPU memory and output playback on the production PC.
+
+## Other pending checks
+
 - Production soak: queue H3 jobs for over an hour, disconnect briefly, reconnect and compare the original prompt IDs. Check playback and saving on the production PC with H.264 and H.265 Main10.
 - While an upstream video is being replaced, confirm its old result cannot be submitted downstream. Reject ambiguous video outputs. Try deleting active nodes and projects during generation, recovery and saving.
 - After retrying in place, recover a previous job from All Tasks as a separate video. Check older tasks after 500 finished entries, and verify shared media, clipboard, undo, covers and historical restores after two idle cleanup intervals.

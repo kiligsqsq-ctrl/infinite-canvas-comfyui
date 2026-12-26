@@ -1,14 +1,12 @@
 import axios from "axios";
 
-import { planWorkflowReferences } from "@/lib/canvas/comfy-reference-plan";
-import { validatePictureReferences, validateSubmittedGraph, validateWorkflowMapping } from "@/lib/canvas/comfy-workflow-mapping";
-import { isComfyFrameCountInput } from "@/lib/canvas/comfy-workflow-bindings";
-import { videoPresetSize } from "@/lib/canvas/video-preset-size";
+import { compileWorkflowPlan } from "@/lib/canvas/comfy-execution-plan";
 import { isDesktopRuntime, isLocalMediaTarget, localMediaPlaybackUrl } from "@/lib/desktop-runtime";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import type { AiConfig, ModelCapability } from "@/stores/use-config-store";
-import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping, ComfyWorkflowPreset } from "@/types/comfy-workflow";
+import type { ComfyWorkflow, ComfyWorkflowPreset } from "@/types/comfy-workflow";
 import { bearerAuthHeaders } from "./auth-headers";
+import { createQueueReader, type QueueState } from "./comfy-queue";
 
 export type ComfyWorkflowCompatibility = {
     requiredNodeTypes: string[];
@@ -22,7 +20,29 @@ export type ComfyMediaReference = {
     blob?: Blob;
 };
 
-export type ComfyVideoJob = { promptId: string; origin: string; servicePath?: string; outputNodeId?: string };
+export type ComfyVideoJob = { promptId: string; pendingClientId?: string; origin: string; servicePath?: string; outputNodeId?: string };
+
+function unconfirmed(message: string) {
+    const error = new Error(message);
+    error.name = "ComfyJobUnconfirmed";
+    return error;
+}
+
+// Lost POST response: only an exact, unique match for our per-submission client ID is safe.
+async function findSubmittedId(base: string, headers: Record<string, string>, clientId: string) {
+    const matches = new Set<string>();
+    const inspect = (row: unknown) => {
+        if (Array.isArray(row) && row[3]?.client_id === clientId && typeof row[1] === "string" && row[1]) matches.add(row[1]);
+    };
+    const options = { headers, timeout: 8000 };
+    const queue = await axios.get<{ queue_running?: unknown[]; queue_pending?: unknown[] }>(base + "/queue", options).catch(() => null);
+    for (const list of [queue?.data?.queue_running, queue?.data?.queue_pending]) if (Array.isArray(list)) list.forEach(inspect);
+    if (!matches.size) {
+        const history = await axios.get<Record<string, { prompt?: unknown }>>(base + "/history?max_items=32", options).catch(() => null);
+        for (const item of Object.values(history?.data || {})) inspect(item?.prompt);
+    }
+    return matches.size === 1 ? [...matches][0] : undefined;
+}
 
 type RunComfyWorkflowArgs = {
     workflowUpdatedAt?: string;
@@ -37,6 +57,7 @@ type RunComfyWorkflowArgs = {
     signal?: AbortSignal;
     onVideoOutput?: (output: ComfyVideoOutput) => void;
     onVideoJob?: (job: ComfyVideoJob) => void;
+    onJobState?: (state: QueueState) => void;
     onCancelUnconfirmed?: (promptId: string) => void;
 };
 
@@ -76,40 +97,25 @@ export async function checkComfyWorkflowCompatibility(baseUrl: string, apiKey: s
     return { requiredNodeTypes, missingNodeTypes: requiredNodeTypes.filter((nodeType) => !installedNodeTypes.has(nodeType)) };
 }
 
-export async function runComfyWorkflow({ workflowId, workflowUpdatedAt, capability, config, prompt, images = [], videos = [], audios = [], params = {}, signal, onVideoOutput, onVideoJob, onCancelUnconfirmed }: RunComfyWorkflowArgs): Promise<Blob> {
+export async function runComfyWorkflow({ workflowId, workflowUpdatedAt, capability, config, prompt, images = [], videos = [], audios = [], params = {}, signal, onVideoOutput, onVideoJob, onJobState, onCancelUnconfirmed }: RunComfyWorkflowArgs): Promise<Blob> {
     const preset = await requireComfyWorkflowPreset(workflowId, capability);
     if (workflowUpdatedAt && workflowUpdatedAt !== preset.updatedAt) throw new Error("工作流已更改，请重新确认映射与参考素材。");
     const mapping = preset.mapping;
-    validateWorkflowMapping(preset.workflow, mapping, capability);
-    if (capability === "video") validatePictureReferences(prompt, images.length);
     const references = { image: images, video: videos, audio: audios };
-    const { workflow, routes } = planWorkflowReferences(preset.workflow, mapping, { image: images.length, video: videos.length, audio: audios.length });
+    const plan = compileWorkflowPlan(preset, { image: images.length, video: videos.length, audio: audios.length }, prompt, params, Math.floor(Math.random() * Number.MAX_SAFE_INTEGER));
     const comfyUrl = normalizeComfyUrl(config.baseUrl);
     const headers = bearerAuthHeaders(config.apiKey);
 
     try {
-        await axios.get(`${comfyUrl}/system_stats`, { headers, signal });
+        await axios.get(`${comfyUrl}/system_stats`, { headers, signal, timeout: 15_000 });
     } catch (error) {
         const hint = isDesktopRuntime() ? "请确认服务已启动且地址可访问。" : "请确认服务已启动并允许跨域访问。";
         throw new Error(`无法连接 ComfyUI（${comfyUrl}）。${hint}${errorDetail(error)}`);
     }
 
-    setBinding(workflow, mapping.prompt, prompt);
-    applyDurationBinding(workflow, mapping, params);
-    // Write the resolution first: custom width/height handling may remove the resolution node afterwards.
-    const resolution = Number.parseFloat(String(params.resolution || ""));
-    setBinding(workflow, mapping.resolution, Number.isFinite(resolution) ? resolution : params.resolution);
-    const requestedSize = String(params.ratio || params.size || "1:1");
-    if (!applyCustomDimensions(workflow, mapping.ratio, requestedSize)) setRatioBinding(workflow, mapping.ratio, requestedSize);
-    applyDirectSizeBindings(workflow, mapping, params);
-    setBinding(workflow, mapping.seed, Math.floor(Math.random() * Number.MAX_SAFE_INTEGER));
-
-    const uploads = await Promise.all(routes.map(async ({ kind, index, loaders }) => {
-        const path = await uploadInput(references[kind][index], kind, index, comfyUrl, headers, signal);
-        for (const loader of loaders) setBinding(workflow, loader, path);
-        return loaders.map(loader => ({ loader, path }));
-    }));
-    const submitted = validateSubmittedGraph(workflow, mapping, capability, prompt, uploads.flat());
+    const paths = await Promise.all(plan.routes.map(({ kind, index }) =>
+        uploadInput(references[kind][index], kind, index, comfyUrl, headers, signal)));
+    const submitted = plan.materialize(paths);
 
     // The output branch was selected before upload. Never delete invalid inputs and resubmit a different graph.
     const outputNodeId = String(mapping.outputNodeId || "");
@@ -132,7 +138,15 @@ export async function runComfyWorkflow({ workflowId, workflowUpdatedAt, capabili
                 const summary = [...nodeErrors.entries()].map(([nodeId, info]) => `${nodeId}（${info.class_type || "节点"}）：${info.errors.map((item) => item.message || item.type).join("；")}`).join(" | ");
                 throw new Error(`ComfyUI 校验工作流失败：${summary}。${hasOutputNodeError ? "你的保存节点依赖不完整（常见原因：模型/LoRA 文件名与实际文件不一致、节点输入未连接），请到 ComfyUI 里修正后重新导入工作流。" : ""}`);
             }
-            throw new Error(`ComfyUI 拒绝了工作流：${errorDetail(error)}`);
+            const status = (error as { response?: { status?: number } })?.response?.status;
+            if (status && status >= 400 && status < 500 && status !== 408) throw new Error(`ComfyUI 拒绝了工作流：${errorDetail(error)}`);
+            const found = await findSubmittedId(comfyUrl, headers, clientId);
+            if (found) return found;
+            if (capability === "video") {
+                const service = new URL(comfyUrl);
+                onVideoJob?.({ promptId: "client:" + clientId, pendingClientId: clientId, origin: service.origin, servicePath: service.pathname, outputNodeId });
+            }
+            throw unconfirmed("未收到 ComfyUI 的任务编号，后端可能已接单。请先核对队列或找回结果，不要重复提交。");
         }
     };
     signal?.throwIfAborted();
@@ -154,7 +168,7 @@ export async function runComfyWorkflow({ workflowId, workflowUpdatedAt, capabili
     else signal?.addEventListener("abort", cancelListener, { once: true });
 
     try {
-        const outputFile = await waitForComfyOutput(comfyUrl, headers, promptId, mapping.outputNodeId, capability, signal, completion);
+        const outputFile = await waitForComfyOutput(comfyUrl, headers, promptId, mapping.outputNodeId, capability, signal, completion, onJobState);
         const query = new URLSearchParams({ filename: outputFile.filename, subfolder: outputFile.subfolder || "", type: outputFile.type || "output" });
         const viewUrl = `${comfyUrl}/view?${query.toString()}`;
         const download = async (downloadSignal?: AbortSignal) => (await axios.get<Blob>(viewUrl, { headers, responseType: "blob", signal: downloadSignal })).data;
@@ -183,8 +197,10 @@ export async function recoverComfyVideo(config: AiConfig, workflowId: string, jo
         outputNodeId = preset.mapping.outputNodeId;
     }
     const headers = bearerAuthHeaders(config.apiKey);
-    const history = (await axios.get<Record<string, HistoryEntry>>(`${comfyUrl}/history/${encodeURIComponent(job.promptId)}`, { headers, timeout: 10000 })).data;
-    const file = selectComfyOutput(history[job.promptId], outputNodeId, "video");
+    const id = job.pendingClientId ? await findSubmittedId(comfyUrl, headers, job.pendingClientId) : job.promptId;
+    if (!id) throw unconfirmed("尚未匹配到原任务，未重新提交。请检查 ComfyUI 队列或历史。");
+    const history = (await axios.get<Record<string, HistoryEntry>>(`${comfyUrl}/history/${encodeURIComponent(id)}`, { headers, timeout: 10000 })).data;
+    const file = selectComfyOutput(history[id], outputNodeId, "video");
     if (!file) throw new Error("没有找到可确认的成片，请检查任务状态和原输出节点。");
     const query = new URLSearchParams({ filename: file.filename, subfolder: file.subfolder || "", type: file.type || "output" });
     const viewUrl = `${comfyUrl}/view?${query.toString()}`;
@@ -203,105 +219,6 @@ function normalizeComfyUrl(baseUrl: string) {
     const comfyUrl = baseUrl.trim().replace(/\/+$/, "");
     if (!/^https?:\/\//i.test(comfyUrl)) throw new Error("Base URL 必须是 ComfyUI 地址，例如 http://127.0.0.1:8188");
     return comfyUrl;
-}
-
-function setBinding(workflow: ComfyWorkflow, binding: ComfyInputBinding | undefined, value: unknown) {
-    if (!binding || value === undefined) return;
-    const node = workflow[binding.nodeId];
-    if (!node?.inputs) throw new Error(`映射节点 ${binding.nodeId} 不存在`);
-    if (!Object.hasOwn(node.inputs, binding.inputName) || Array.isArray(node.inputs[binding.inputName])) {
-        throw new Error(`节点 ${binding.nodeId} 的 ${binding.inputName} 不是可直接写入的参数，请重新识别工作流或选择上游参数。`);
-    }
-    node.inputs[binding.inputName] = value;
-}
-
-function applyCustomDimensions(workflow: ComfyWorkflow, binding: ComfyInputBinding | undefined, value: string) {
-    const match = value.match(/^(\d+)x(\d+)$/i);
-    if (!match || !binding) return false;
-    const sourceNodeId = String(binding.nodeId);
-    const sourceNode = workflow[sourceNodeId];
-    if (!/resolution|size|dimension/i.test(`${sourceNode?.class_type || ""} ${sourceNode?._meta?.title || ""}`)) return false;
-    const width = Number(match[1]);
-    const height = Number(match[2]);
-    let replaced = false;
-    for (const node of Object.values(workflow)) {
-        for (const [name, input] of Object.entries(node.inputs || {})) {
-            if (!Array.isArray(input) || String(input[0]) !== sourceNodeId) continue;
-            if (Number(input[1]) === 0) {
-                node.inputs[name] = width;
-                replaced = true;
-            }
-            if (Number(input[1]) === 1) {
-                node.inputs[name] = height;
-                replaced = true;
-            }
-        }
-    }
-    if (replaced && !Object.values(workflow).some(node => Object.values(node.inputs).some(value => Array.isArray(value) && String(value[0]) === sourceNodeId))) {
-        delete workflow[sourceNodeId];
-    }
-    return replaced;
-}
-
-function applyDurationBinding(workflow: ComfyWorkflow, mapping: ComfyWorkflowMapping, params: Record<string, unknown>) {
-    if (!mapping.duration) return;
-    const seconds = Math.max(1, Number(params.seconds) || 1);
-    // Frame-count inputs need seconds × fps; second-based inputs take the seconds directly.
-    if (isComfyFrameCountInput(mapping.duration.inputName)) {
-        const fpsBinding = mapping.fps;
-        const fpsValue = fpsBinding ? Number(workflow[fpsBinding.nodeId]?.inputs?.[fpsBinding.inputName]) : NaN;
-        const fps = Number.isFinite(fpsValue) && fpsValue > 0 ? fpsValue : 16;
-        setBinding(workflow, mapping.duration, Math.max(1, Math.round(seconds * fps)));
-        return;
-    }
-    setBinding(workflow, mapping.duration, seconds);
-}
-
-function directSizeFromParams(params: Record<string, unknown>) {
-    const requested = String(params.ratio || params.size || "");
-    const megapixels = Number.parseFloat(String(params.resolution || ""));
-    const custom = requested.match(/^(\d+)x(\d+)$/i);
-    if (custom) return { width: Number(custom[1]), height: Number(custom[2]) };
-    const ratio = requested.match(/^(\d+):(\d+)$/);
-    if (!ratio) return null;
-    const rw = Number(ratio[1]);
-    const rh = Number(ratio[2]);
-    if (!rw || !rh) return null;
-    const exact = params.seconds !== undefined && videoPresetSize(requested, megapixels);
-    if (exact) return exact;
-    const pixels = Number.isFinite(megapixels) && megapixels > 0 ? megapixels * 1_000_000 : 1_000_000;
-    return {
-        width: Math.ceil(Math.sqrt(pixels * (rw / rh)) / 32) * 32,
-        height: Math.ceil(Math.sqrt(pixels / (rw / rh)) / 32) * 32,
-    };
-}
-
-function applyDirectSizeBindings(workflow: ComfyWorkflow, mapping: ComfyWorkflowMapping, params: Record<string, unknown>) {
-    if (!mapping.width && !mapping.height) return;
-    const size = directSizeFromParams(params);
-    if (!size) return;
-    setBinding(workflow, mapping.width, size.width);
-    setBinding(workflow, mapping.height, size.height);
-}
-
-function setRatioBinding(workflow: ComfyWorkflow, binding: ComfyInputBinding | undefined, value: string) {
-    if (!binding) return;
-    // Only ratio-shaped values belong in aspect_ratio inputs; custom sizes must go through applyCustomDimensions.
-    if (!/^\d+:\d+$/.test(value)) return;
-    const labels: Record<string, string> = {
-        "1:1": "1:1 (Square)",
-        "2:3": "2:3 (Portrait Photo)",
-        "3:2": "3:2 (Photo)",
-        "3:4": "3:4 (Portrait Standard)",
-        "4:3": "4:3 (Standard)",
-        "9:16": "9:16 (Portrait Widescreen)",
-        "16:9": "16:9 (Widescreen)",
-        "21:9": "21:9 (Ultrawide)",
-    };
-    const node = workflow[binding.nodeId];
-    const current = node?.inputs?.[binding.inputName];
-    const mapped = labels[value];
-    setBinding(workflow, binding, mapped && (/resolutionselector/i.test(node?.class_type || "") || /^\d+:\d+\s*\(/.test(String(current || ""))) ? mapped : value);
 }
 
 type ComfyNodeErrors = Map<string, { class_type?: string; errors: Array<{ message?: string; type?: string }> }>;
@@ -404,7 +321,7 @@ function listenForComfyCompletion(comfyUrl: string, clientId: string) {
         try {
             const { type, data } = JSON.parse(event.data);
             const id = data?.prompt_id;
-            if (typeof id !== "string" || !(type === "execution_success" || (type === "executing" && data.node === null))) return;
+            if (typeof id !== "string" || !(type === "execution_success" || type === "execution_error" || type === "execution_interrupted" || (type === "executing" && data.node === null))) return;
             if (listener?.promptId === id) listener.wake();
             else if (pending.size < 32) pending.add(id);
         } catch { /* HTTP polling remains authoritative. */ }
@@ -419,12 +336,15 @@ function listenForComfyCompletion(comfyUrl: string, clientId: string) {
     };
 }
 
-async function waitForComfyOutput(comfyUrl: string, headers: Record<string, string>, promptId: string, outputNodeId: string, capability: Exclude<ModelCapability, "text">, signal?: AbortSignal, completion?: ReturnType<typeof listenForComfyCompletion>) {
+const readQueue = createQueueReader(axios);
+
+async function waitForComfyOutput(comfyUrl: string, headers: Record<string, string>, promptId: string, outputNodeId: string, capability: Exclude<ModelCapability, "text">, signal?: AbortSignal, completion?: ReturnType<typeof listenForComfyCompletion>, onJobState?: (state: QueueState) => void) {
     const startedAt = Date.now();
     // Only time out an unverifiable job. Time spent queued or running is not a failure.
     let lastConfirmed = startedAt;
-    const pollInterval = capability === "video" && localMediaPlaybackUrl(comfyUrl) ? 750 : 2500;
-    let lastQueueCheck = startedAt;
+    const localVideo = capability === "video" && localMediaPlaybackUrl(comfyUrl);
+    let lastQueueCheck = onJobState ? -Infinity : startedAt;
+    let previousState: QueueState | undefined;
     let consecutiveMissing = 0;
     let disconnectedAt: number | undefined;
     let retryDelay = 1000;
@@ -439,11 +359,11 @@ async function waitForComfyOutput(comfyUrl: string, headers: Record<string, stri
             if (signal?.aborted) throw error;
             consecutiveMissing = 0;
             const status = axios.isAxiosError(error) ? error.response?.status : undefined;
-            if (status === 401 || status === 403) throw new Error(`无权查询 ComfyUI 任务 ${promptId}，请检查渠道配置。`);
+            if (status === 401 || status === 403) throw unconfirmed(`无权查询 ComfyUI 任务 ${promptId}，请检查渠道配置。`);
             // Reconnect to this prompt only. Retrying /prompt here would create a second job.
             disconnectedAt ??= Date.now();
             if (Date.now() - disconnectedAt >= 300_000) {
-                throw new Error(`已持续 5 分钟无法查询 ComfyUI 任务 ${promptId}，任务可能仍在运行。请恢复连接后找回成片，不要重复提交。${errorDetail(error)}`);
+                throw unconfirmed(`已持续 5 分钟无法查询 ComfyUI 任务 ${promptId}，任务可能仍在运行。请恢复连接后找回成片，不要重复提交。${errorDetail(error)}`);
             }
             await delay(retryDelay, signal);
             retryDelay = Math.min(retryDelay * 2, 10_000);
@@ -467,24 +387,29 @@ async function waitForComfyOutput(comfyUrl: string, headers: Record<string, stri
                 throw new Error(`输出节点 ${outputNodeId} 没有返回${capabilityLabel(capability)}文件（ComfyUI 实际输出：${summary || "无"}）。请确认工作流里的保存节点没有被禁用，或到 ComfyUI 里查看该任务。`);
             }
         }
-        // A task missing from both history and the queue will never appear (ComfyUI restarted or queue cleared).
-        // Only judge loss when the queue format is recognizable; unknown formats keep waiting on history.
-        if (!entry && Date.now() - startedAt > 30_000 && Date.now() - lastQueueCheck >= 2500) {
+        // Only a valid queue snapshot counts as evidence. Give a newly submitted job time to appear.
+        const interval = consecutiveMissing || previousState === "queued" ? 2500 : 15000;
+        if (!entry && (onJobState || Date.now() - startedAt > 30_000) && Date.now() - lastQueueCheck >= interval) {
             lastQueueCheck = Date.now();
             try {
-                const queue = (await axios.get<{ queue_running?: unknown[]; queue_pending?: unknown[] }>(`${comfyUrl}/queue`, { headers, signal, timeout: 10_000 })).data;
-                const entries = Array.isArray(queue?.queue_running) && Array.isArray(queue?.queue_pending) ? [...queue.queue_running, ...queue.queue_pending] : null;
-                if (entries?.some((row) => Array.isArray(row) && String(row[1]) === promptId)) lastConfirmed = Date.now();
-                const missing = entries?.every((item) => Array.isArray(item) && item.length > 1 && String(item[1]) !== promptId);
-                consecutiveMissing = missing ? consecutiveMissing + 1 : 0;
+                const queue = await readQueue(comfyUrl, headers, signal);
+                const state = queue?.get(promptId);
+                if (state) {
+                    lastConfirmed = Date.now();
+                    if (state !== previousState && !signal?.aborted) onJobState?.(state);
+                    previousState = state;
+                }
+                consecutiveMissing = queue && !state && Date.now() - startedAt > 30_000 ? consecutiveMissing + 1 : 0;
             } catch {
                 consecutiveMissing = 0;
             }
-            if (consecutiveMissing >= 3) throw new Error(`ComfyUI 未找到任务 ${promptId}，请先在 ComfyUI 历史中确认是否已出片。`);
+            if (consecutiveMissing >= 3) throw unconfirmed(`ComfyUI 未找到任务 ${promptId}，请先在 ComfyUI 历史中确认是否已出片。`);
         } else if (entry) {
             consecutiveMissing = 0;
         }
-        if (Date.now() - lastConfirmed >= 3_600_000) throw new Error(`一小时内无法确认 ComfyUI 任务 ${promptId} 的状态，请先检查后端队列和历史，不要重复提交。`);
+        if (Date.now() - lastConfirmed >= 3_600_000) throw unconfirmed(`一小时内无法确认 ComfyUI 任务 ${promptId} 的状态，请先检查后端队列和历史，不要重复提交。`);
+        // Local socket completion wakes immediately. Bound HTTP fallback latency even with silent sockets.
+        const pollInterval = localVideo && Date.now() - startedAt < 5000 ? 750 : 2500;
         await delay(pollInterval, signal, completion ? (wake) => completion.subscribe(promptId, wake) : undefined);
     }
 }
@@ -496,10 +421,11 @@ type HistoryEntry = {
 
 export function selectComfyOutput(entry: HistoryEntry | undefined, outputNodeId: string, capability: Exclude<ModelCapability, "text">) {
     const status = entry?.status;
+    if (/^(cancelled|canceled|interrupted|failed|failure)$/i.test(status?.status_str || "")) throw new Error("ComfyUI 任务已取消、中断或失败。");
     if (status?.status_str === "error") throw new Error(`ComfyUI 执行失败：${historyError(status.messages)}`);
     if (!entry?.outputs || status?.completed === false || (status?.status_str && status.status_str !== "success")) return null;
     const mapped = collectOutputFiles(entry.outputs[outputNodeId]);
-    const selected = capability === "video" ? selectFinalVideo(mapped, outputNodeId) : findOutputFile(mapped, capability);
+    const selected = capability === "video" ? selectFinalVideo(mapped, outputNodeId) : selectMappedMedia(mapped, outputNodeId, capability);
     if (selected) return selected;
     // A mapped PNG preview can accompany a single final video. Never guess between branches.
     if (!(status?.completed || status?.status_str === "success")) return null;
@@ -512,12 +438,21 @@ export function selectComfyOutput(entry: HistoryEntry | undefined, outputNodeId:
     return candidates[0] ?? null;
 }
 
+function selectMappedMedia(files: unknown[], outputNodeId: string, capability: "image" | "audio") {
+    const candidates = files.map(item => findOutputFile([item], capability))
+        .filter((file): file is ComfyOutputFile => !!file && (!file.type || file.type === "output"));
+    const finals = candidates.filter(file => file.type === "output");
+    const unique = new Map((finals.length ? finals : candidates).map(file => [JSON.stringify([file.subfolder || "", file.filename]), file]));
+    if (unique.size > 1) throw new Error(`输出节点 ${outputNodeId} 返回多个结果，请指定唯一的保存节点。`);
+    return unique.values().next().value ?? null;
+}
+
 function selectFinalVideo(files: unknown[], outputNodeId: string, fallback = false) {
     // VHS can emit both a preview and a final file. Ordering is not a contract.
     const candidates = files.map((item) => findOutputFile([item], "video"))
         .filter((file): file is ComfyOutputFile => !!file && (file.type === "output" || (!fallback && !file.type)));
     const videos = candidates.filter(file => !/\.gif(?:\?|$)/i.test(file.filename));
-    const matching = videos.length ? videos : candidates;
+    const matching = videos; // A GIF preview is not a playable video result.
     const finals = matching.filter(file => file.type === "output");
     const unique = new Map((finals.length ? finals : matching).map(file =>
         [JSON.stringify([file.subfolder || "", file.filename]), file]));

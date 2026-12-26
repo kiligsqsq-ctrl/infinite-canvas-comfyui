@@ -1,5 +1,5 @@
 import { getH3PromptEnhancedReferences, getH3PromptEnhancedSlotMapping, isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
-import { findComfyFrameCountBinding, findComfyFrameRateBinding, findH3ImageSizeBindings } from "@/lib/canvas/comfy-workflow-bindings";
+import { isComfyFrameCountInput, findComfyFrameRateBinding, findH3ImageSizeBindings } from "@/lib/canvas/comfy-workflow-bindings";
 import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping, ComfyWorkflowPreset } from "@/types/comfy-workflow";
 
 type Capability = ComfyWorkflowPreset["capability"];
@@ -125,6 +125,8 @@ export function validateWorkflowMapping(workflow: ComfyWorkflow, mapping: ComfyW
         if (field === "prompt" && typeof value !== "string") throw new Error("提示词必须映射到可编辑的文本字段。");
     }
     if (Boolean(mapping.width) !== Boolean(mapping.height)) throw new Error("宽度和高度需要成对设置。");
+    if (mapping.width?.inputName === "height" || mapping.height?.inputName === "width") throw new Error("宽度和高度的映射接反了。");
+    if (capability === "video") validateH3Stages(workflow, mapping);
     const loaders = new Set<string>();
     for (const binding of [...mapping.imageSlots, ...mapping.videoSlots, ...mapping.audioSlots]) {
         if (loaders.has(binding.nodeId) || typeof check(binding) !== "string") {
@@ -145,6 +147,54 @@ export function validateWorkflowMapping(workflow: ComfyWorkflow, mapping: ComfyW
                 throw new Error(`节点 ${loader.nodeId} 的参考端口存在歧义，请检查首尾帧或编号连线。`);
             }
             if (position !== index) throw new Error(`参考顺序与 ${targets[0].inputName} 不一致，请重新识别并核对参考槽位。`);
+        }
+    }
+}
+
+// A later pass may depend on the first through a latent upscale. Validate provenance,
+// never force the second pass (or the final VSR output) to equal the first dimensions.
+function validateH3Stages(workflow: ComfyWorkflow, mapping: ComfyWorkflowMapping) {
+    const same = (a: ComfyInputBinding | undefined, b: ComfyInputBinding | undefined) =>
+        Boolean(a && b && a.nodeId === b.nodeId && a.inputName === b.inputName);
+    function dependsOn(value: unknown, target: string, seen = new Set<string>()): boolean {
+        const id = linked(value);
+        if (!id || seen.has(id) || !workflow[id]) return false;
+        if (id === target) return true;
+        seen.add(id);
+        return Object.values(workflow[id].inputs).some(input => dependsOn(input, target, seen));
+    }
+    for (const [nodeId, node] of Object.entries(workflow)) {
+        if (!/^MiniMaxH3(?:Audio|Video)?Conditioning/i.test(node.class_type || "")) continue;
+        const { inputs } = node;
+        const length = ["length", "num_frames", "duration", "seconds"].find(key => Object.hasOwn(inputs, key));
+        if (length && mapping.duration) {
+            const source = typeof inputs[length] === "number" ? { nodeId, inputName: length } : traceScalar(workflow, inputs[length], "seconds");
+            if (!same(source, mapping.duration)) throw new Error(`H3 节点 ${nodeId} 的时长未使用映射的秒数来源。请让各采样阶段共用时长控制。`);
+        }
+        for (const axis of ["width", "height"] as const) {
+            if (!Object.hasOwn(inputs, axis)) continue;
+            const input = inputs[axis];
+            const sourceId = linked(input);
+            if (sourceId && Array.isArray(input)) {
+                const source = workflow[sourceId];
+                const start = /^ResolutionSelector$/i.test(source.class_type || "") ? 0
+                    : /^MiniMaxH3LearnedLatentUpscale/i.test(source.class_type || "") ? 1 : undefined;
+                if (start !== undefined) {
+                    if (input[1] !== start + Number(axis === "height") || linked(inputs[axis === "width" ? "height" : "width"]) !== sourceId) {
+                        throw new Error(`H3 节点 ${nodeId} 的宽高端口不匹配，应接节点 ${sourceId} 的 ${start}、${start + 1} 号输出。`);
+                    }
+                    if (start === 0 && ((mapping.ratio && mapping.ratio.inputName !== "aspect_ratio" && mapping.ratio.nodeId === sourceId) ||
+                        (mapping.resolution && mapping.resolution.inputName !== "megapixels" && mapping.resolution.nodeId === sourceId))) {
+                        throw new Error("一采比例或百万像素映射错误，请重新识别尺寸输入。");
+                    }
+                }
+            }
+            const controls = mapping[axis] ? [mapping[axis]] : [mapping.ratio, mapping.resolution];
+            for (const binding of controls) {
+                if (!binding) continue;
+                const fixed = same(binding, { nodeId, inputName: axis });
+                if (!fixed && !dependsOn(inputs[axis], binding.nodeId)) throw new Error(`H3 节点 ${nodeId} 的 ${axis} 不受一采尺寸或放大链控制，请检查分辨率映射。`);
+            }
         }
     }
 }
@@ -306,15 +356,26 @@ export function guessMapping(workflow: ComfyWorkflow, capability: Capability, se
         width: { nodeId: sizeNode[0], inputName: "width" }, height: { nodeId: sizeNode[0], inputName: "height" },
     });
     const h3Prompt = h3 && (typeof h3[1].inputs.prompt === "string" ? { nodeId: h3[0], inputName: "prompt" } : traceScalar(workflow, h3[1].inputs.prompt, "prompt"));
-    const h3Duration = h3 && traceScalar(workflow, h3[1].inputs.length, "seconds");
+    function durationBinding() {
+        const sources = new Map<string, ComfyInputBinding>();
+        for (const [nodeId, node] of h3 ? [h3] : entries) {
+            if (/load|preview/i.test(node.class_type || "")) continue;
+            for (const [inputName, value] of Object.entries(node.inputs)) {
+                if (!isComfyFrameCountInput(inputName) && !/^(duration|seconds)$/i.test(inputName)) continue;
+                const binding = typeof value === "number" ? { nodeId, inputName } : traceScalar(workflow, value, "seconds");
+                if (binding) sources.set(JSON.stringify(binding), binding);
+            }
+        }
+        return sources.size === 1 ? [...sources.values()][0] : undefined;
+    }
     return {
         prompt: h3Prompt || findPrompt(workflow, entries),
-        duration: capability === "video" ? h3Duration || findComfyFrameCountBinding(workflow) || scalar(/^(duration|seconds|length)$/i, "number") : undefined,
+        duration: capability === "video" ? durationBinding() : undefined,
         ratio: scalar(/^(aspect[_\s-]*ratio|ratio)$/i, "string", true),
         resolution: scalar(/^megapixels?$/i, "number", true) || scalar(/^resolution$/i, "number", true),
         seed: scalar(/^(noise_)?seed$/i, "number"),
         ...size,
-        fps: findComfyFrameRateBinding(workflow),
+        fps: capability === "video" ? findComfyFrameRateBinding(workflow, outputNodeId) : undefined,
         imageSlots: slots("image"),
         videoSlots: slots("video"),
         audioSlots: slots("audio"),

@@ -66,7 +66,7 @@ export function analyzeCanvas(nodes: CanvasNodeData[], connections: CanvasConnec
             issues.push(createDiagnostic("topology.self-edge", "节点连接到了自身", [connection.fromNodeId], [connection.id]));
             continue;
         }
-        const pairKey = [connection.fromNodeId, connection.toNodeId].sort().join("::");
+        const pairKey = JSON.stringify([connection.fromNodeId, connection.toNodeId]);
         const bucket = pairCounts.get(pairKey) || [];
         bucket.push(connection);
         pairCounts.set(pairKey, bucket);
@@ -76,7 +76,7 @@ export function analyzeCanvas(nodes: CanvasNodeData[], connections: CanvasConnec
 
     for (const bucket of pairCounts.values()) {
         if (bucket.length > 1) {
-            const [first, second] = bucket;
+            const [first] = bucket;
             issues.push(createDiagnostic("topology.duplicate-edge", "两个节点之间存在重复连线", [first.fromNodeId, first.toNodeId], bucket.map((connection) => connection.id)));
         }
     }

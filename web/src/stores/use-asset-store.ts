@@ -4,8 +4,7 @@ import { persist, type PersistStorage, type StorageValue } from "zustand/middlew
 import { canvasTransaction } from "@/services/canvas-project-storage";
 import { nanoid } from "nanoid";
 import { primaryLocalForageStorage } from "@/lib/localforage-storage";
-import { resolveImageUrl, uploadImage } from "@/services/image-storage";
-import { resolveMediaUrl } from "@/services/file-storage";
+import { uploadImage } from "@/services/image-storage";
 
 export type AssetKind = "text" | "image" | "video" | "audio";
 export type TextAsset = AssetBase<"text"> & { data: { content: string } };
@@ -80,22 +79,18 @@ const assetStorage: PersistStorage<AssetStore> = {
         if (!value) return null;
         const parsed = JSON.parse(value) as StorageValue<AssetStore>;
         previous = persistable(parsed.state.assets);
-        parsed.state.assets = await Promise.all(
-            parsed.state.assets.map(async (asset) => {
-                if (asset.kind === "video" && asset.data.storageKey) return { ...asset, data: { ...asset.data, url: await resolveMediaUrl(asset.data.storageKey, asset.data.url) } };
-                if (asset.kind === "audio" && asset.data.storageKey) return { ...asset, data: { ...asset.data, url: await resolveMediaUrl(asset.data.storageKey, asset.data.url) } };
-                if (asset.kind !== "image") return asset;
-                if (asset.data.storageKey)
-                    return {
-                        ...asset,
-                        coverUrl: !asset.coverUrl || asset.coverUrl.startsWith("blob:") ? await resolveImageUrl(asset.data.storageKey) : asset.coverUrl,
-                        data: { ...asset.data, dataUrl: await resolveImageUrl(asset.data.storageKey, asset.data.dataUrl) },
-                    };
-                if (!asset.data.dataUrl.startsWith("data:image/")) return asset;
-                const image = await uploadImage(asset.data.dataUrl);
-                return { ...asset, coverUrl: asset.coverUrl.startsWith("data:image/") ? image.url : asset.coverUrl, data: { ...asset.data, dataUrl: image.url, storageKey: image.storageKey, bytes: image.bytes, mimeType: image.mimeType } };
-            }),
-        );
+        // Migrate old inline files serially. Ordinary startup reads metadata only.
+        const assets = [...previous];
+        for (const [index, asset] of assets.entries()) {
+            if (asset.kind !== "image" || asset.data.storageKey || !asset.data.dataUrl?.startsWith("data:image/")) continue;
+            const image = await uploadImage(asset.data.dataUrl);
+            assets[index] = {
+                ...asset,
+                coverUrl: asset.coverUrl === asset.data.dataUrl ? "" : asset.coverUrl,
+                data: { ...asset.data, dataUrl: "", storageKey: image.storageKey, bytes: image.bytes, mimeType: image.mimeType },
+            };
+        }
+        parsed.state.assets = assets;
         return parsed;
     },
     async setItem(name, value) {
@@ -137,16 +132,16 @@ export const useAssetStore = create<AssetStore>()(
             addAsset: (asset) => {
                 const now = new Date().toISOString();
                 const id = nanoid();
-                set((state) => ({ assets: [{ ...asset, id, createdAt: now, updatedAt: now } as Asset, ...state.assets] }));
+                set((state) => ({ assets: [...persistable([{ ...asset, id, createdAt: now, updatedAt: now } as Asset]), ...state.assets] }));
                 return id;
             },
             updateAsset: (id, patch) =>
                 set((state) => ({
-                    assets: state.assets.map((asset) => (asset.id === id ? ({ ...asset, ...patch, updatedAt: new Date().toISOString() } as Asset) : asset)),
+                    assets: state.assets.map((asset) => (asset.id === id ? persistable([{ ...asset, ...patch, updatedAt: new Date().toISOString() } as Asset])[0] : asset)),
                 })),
             // Removing a library entry must not delete media that other canvases or versions may share.
             removeAsset: (id) => set((state) => ({ assets: state.assets.filter((asset) => asset.id !== id) })),
-            replaceAssets: (assets) => set({ assets }),
+            replaceAssets: (assets) => set({ assets: persistable(assets) }),
         }),
         {
             name: ASSET_STORE_KEY,

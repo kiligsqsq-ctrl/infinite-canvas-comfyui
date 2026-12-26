@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { App } from "antd";
 import type { CanvasBackgroundMode } from "@/lib/canvas-theme";
 import { hydrateAssistantImages, hydrateCanvasImages, resetInterruptedGeneration } from "@/lib/canvas/canvas-generation-helpers";
-import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { loadCanvasProject, useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { registerVideoDeliveryWriter, useVideoDeliveries } from "@/stores/canvas/canvas-video-delivery";
 import { useGenerationTaskStore } from "@/stores/use-generation-task-store";
 import type { CanvasAssistantSession, CanvasConnection, CanvasNodeData, ContextMenuState, ViewportTransform } from "@/types/canvas";
@@ -53,14 +53,15 @@ export function useCanvasDocument(projectId: string, isNodeDragging: boolean) {
     useEffect(() => {
         if (!hydrated) return;
         setProjectLoaded(false);
-        const project = openProject(projectId);
-        if (!project) {
+        if (!openProject(projectId)) {
             navigate("/canvas", { replace: true });
             return;
         }
 
         let active = true;
         const restore = async () => {
+            const project = await loadCanvasProject(projectId);
+            if (!active) return;
             const activeIds = new Set(useGenerationTaskStore.getState().tasks.filter((task) => task.projectId === projectId && (task.status === "queued" || task.status === "running")).flatMap((task) => [task.originNodeId, task.runningNodeId, task.resultNodeId]));
             const restoredNodes = await hydrateCanvasImages(resetInterruptedGeneration(project.nodes).map((node, index) => activeIds.has(node.id) ? project.nodes[index] : node));
             const restoredSessions = await hydrateAssistantImages(project.chatSessions || []);
@@ -89,7 +90,11 @@ export function useCanvasDocument(projectId: string, isNodeDragging: boolean) {
             setHistoryState({ canUndo: false, canRedo: false });
             setProjectLoaded(true);
         };
-        void restore();
+        void restore().catch(error => {
+            if (!active) return;
+            message.error(error instanceof Error ? error.message : "无法打开画布，请检查本地数据。");
+            navigate("/canvas", { replace: true });
+        });
         return () => { active = false; };
     }, [hydrated, history, navigate, openProject, projectId]);
 

@@ -750,7 +750,7 @@ function VideoNodeContent({ node, theme, onRetry }: NodeContentRendererProps) {
                 </div>
             ) : loading || failed ? (
                 <div className="absolute left-2 top-2 max-w-[70%] rounded bg-black/75 px-2 py-1 text-xs text-white" role="status" title={node.metadata?.errorDetails} onMouseDown={(event) => event.stopPropagation()}>
-                    {t(loading ? "canvas.videoReplacing" : "canvas.videoPrevious")}
+                    {unconfirmed ? "结果待确认 · 已保留上一版" : t(loading ? "canvas.videoReplacing" : "canvas.videoPrevious")}
                     {failed && job && workflowId && model && <button type="button" className="ml-2 underline" disabled={recovering} onClick={() => void recover()}>{t("canvas.videoRecover")}</button>}
                     {recoveryError && <p role="alert">{recoveryError}</p>}
                 </div>
@@ -834,7 +834,7 @@ function ImageContent({
     const isBatchRoot = batchCount > 1;
     const primaryImageId = node.metadata?.primaryImageId || images[0]?.id;
     const primaryImage = images.find((image) => image.id === primaryImageId);
-    const primaryContent = primaryImage?.content || node.metadata?.content;
+    const primaryContent = node.metadata?.content;
 
     return (
         <BatchFrame batchCount={batchCount} batchExpanded={batchExpanded} onToggleBatch={onToggleBatch}>

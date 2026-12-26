@@ -7,7 +7,7 @@ import { useTranslation } from "react-i18next";
 import i18n from "@/i18n";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
-import type { NodeGenerationInput } from "./canvas-node-generation";
+import type { NodeGenerationInput } from "@/lib/canvas/canvas-node-generation";
 
 type CanvasConfigComposerProps = {
     value: string;

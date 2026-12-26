@@ -24,6 +24,10 @@ export async function readImageStorageUsage() {
     return usage;
 }
 
+export function uploadGeneratedImage(result: { dataUrl: string; blob?: Blob }) {
+    return uploadImage(result.blob ?? result.dataUrl);
+}
+
 export async function uploadImage(input: string | Blob): Promise<UploadedImage> {
     const blob = typeof input === "string" ? await (await fetch(input)).blob() : input;
     const storageKey = `image:${nanoid()}`;
@@ -93,7 +97,7 @@ export function collectImageStorageKeys(value: unknown, keys = new Set<string>()
     return keys;
 }
 
-function blobToDataUrl(blob: Blob) {
+export function blobToDataUrl(blob: Blob) {
     return new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ""));

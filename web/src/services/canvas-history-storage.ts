@@ -8,6 +8,7 @@ let writeQueue: Promise<unknown> = Promise.resolve();
 const lastAutomaticRequest = new Map<string, number>();
 
 export function saveCanvasVersion(project: CanvasProject, manual = false, force = false) {
+    if (project.summary) return Promise.reject(new Error("画布未载入，无法保存历史版本。"));
     if (!manual && !force) {
         const now = Date.now();
         if (now - (lastAutomaticRequest.get(project.id) ?? 0) < 5 * 60_000) return Promise.resolve();

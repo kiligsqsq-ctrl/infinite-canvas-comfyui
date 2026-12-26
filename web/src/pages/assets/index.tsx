@@ -13,6 +13,8 @@ import { uploadMediaFile } from "@/services/file-storage";
 import { cn } from "@/lib/utils";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useAssetStore, type Asset, type AssetKind, type ImageAsset } from "@/stores/use-asset-store";
+import { useAssetMedia } from "@/hooks/use-asset-media";
+import { retainMedia } from "@/services/media-url-cache";
 import { exportAssets, readAssetPackage } from "./asset-transfer";
 
 type AssetFormValues = {
@@ -70,6 +72,7 @@ export default function AssetsPage() {
     const title = Form.useWatch("title", form) || "";
     const tags = Form.useWatch("tags", form) || [];
     const content = Form.useWatch("content", form) || "";
+    useEffect(() => retainMedia(() => [previewAsset, isAssetOpen && imageDraft]), [previewAsset, isAssetOpen, imageDraft]);
     const validAssets = useMemo(() => assets.filter((asset) => asset.kind === "text" || asset.kind === "image" || asset.kind === "video" || asset.kind === "audio"), [assets]);
 
     const allTags = useMemo(() => Array.from(new Set(validAssets.flatMap((asset) => asset.tags || []))).slice(0, 40), [validAssets]);
@@ -297,13 +300,13 @@ export default function AssetsPage() {
             message.warning(t("assets.noneToExport"));
             return;
         }
-        await exportAssets(validAssets, t("assets.packageName"));
+        await exportAssets(validAssets, t("assets.packageName")).catch(() => message.error(t("assets.storageError")));
     };
 
     const exportSelectedAssets = async () => {
         const selected = validAssets.filter((asset) => selectedIds.has(asset.id));
         if (!selected.length) return;
-        await exportAssets(selected, t("assets.packageName"));
+        await exportAssets(selected, t("assets.packageName")).catch(() => message.error(t("assets.storageError")));
     };
 
     const importAssetZip = async (file?: File) => {
@@ -520,8 +523,8 @@ export default function AssetsPage() {
                                 <Checkbox className="absolute left-2 top-2 z-10" checked={selectedIds.has(asset.id)} onChange={(event) => toggleSelected(asset.id, event.target.checked)} />
                                 <AssetCard
                                     asset={asset}
-                                    onOpen={() => setPreviewAsset(asset)}
-                                    onEdit={() => openEdit(asset)}
+                                    onOpenAsset={setPreviewAsset}
+                                    onEditAsset={openEdit}
                                     onCopy={copyAssetText}
                                     onDownload={downloadAsset}
                                     onDelete={() => setDeletingAsset(asset)}
@@ -706,9 +709,9 @@ export default function AssetsPage() {
 }
 
 function AssetCard({
-    asset,
-    onOpen,
-    onEdit,
+    asset: source,
+    onOpenAsset,
+    onEditAsset,
     onCopy,
     onDownload,
     onDelete,
@@ -716,8 +719,8 @@ function AssetCard({
     onOpenSource,
 }: {
     asset: Asset;
-    onOpen: () => void;
-    onEdit: () => void;
+    onOpenAsset: (asset: Asset) => void;
+    onEditAsset: (asset: Asset) => void;
     onCopy: (asset: Asset) => void;
     onDownload: (asset: Asset) => void;
     onDelete: () => void;
@@ -725,6 +728,10 @@ function AssetCard({
     onOpenSource: (projectId: string) => void;
 }) {
     const { t } = useTranslation();
+    const { message } = App.useApp();
+    const { asset, ready, missing } = useAssetMedia(source);
+    const onOpen = () => ready ? onOpenAsset(asset) : missing && message.error(t("assets.storageError"));
+    const onEdit = () => ready ? onEditAsset(asset) : missing && message.error(t("assets.storageError"));
     const cover = asset.coverUrl || (asset.kind === "image" ? asset.data.dataUrl : "");
     const summary = assetSummary(asset);
     const sourceProjectId = typeof asset.metadata?.projectId === "string" ? asset.metadata.projectId : "";
@@ -737,7 +744,7 @@ function AssetCard({
                 <button type="button" className="block w-full text-left" onClick={onOpen}>
                     {cover ? (
                         <img src={cover} alt={asset.title} className="aspect-[4/3] w-full object-cover" />
-                    ) : asset.kind === "video" ? (
+                    ) : asset.kind === "video" && ready ? (
                         <video src={asset.data.url} muted playsInline preload="metadata" className="aspect-[4/3] w-full object-cover" />
                     ) : asset.kind === "audio" ? (
                         <div className="flex aspect-[4/3] items-center justify-center bg-stone-100 text-stone-400 dark:bg-stone-900 dark:text-stone-500">
@@ -777,7 +784,7 @@ function AssetCard({
                 <Button size="small" onClick={onOpen}>
                     {t("common.view")}
                 </Button>
-                <Button size="small" icon={<FolderOpen className="size-3.5" />} onClick={onInsert}>
+                <Button disabled={!ready} size="small" icon={<FolderOpen className="size-3.5" />} onClick={onInsert}>
                     {t("assets.insertToCanvas")}
                 </Button>
                 <Button size="small" icon={<PencilLine className="size-3.5" />} onClick={onEdit}>
@@ -789,7 +796,7 @@ function AssetCard({
                     </Button>
                 ) : null}
                 {asset.kind !== "text" ? (
-                    <Button size="small" icon={<Download className="size-3.5" />} onClick={() => onDownload(asset)}>
+                    <Button disabled={!ready} size="small" icon={<Download className="size-3.5" />} onClick={() => onDownload(asset)}>
                         {t("common.download")}
                     </Button>
                 ) : null}

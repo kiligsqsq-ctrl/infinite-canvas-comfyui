@@ -10,6 +10,7 @@ import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/ty
 import { getGenerationResourceNodes, hasStableVideoReferences } from "@/lib/canvas/canvas-resource-references";
 import { resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
 
+// Shared by preview, rendering and submission; keep media order independent of the viewport.
 export type NodeGenerationContext = {
     prompt: string;
     referenceImages: ReferenceImage[];

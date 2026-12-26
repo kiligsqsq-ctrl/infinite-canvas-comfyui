@@ -2,13 +2,13 @@ import { create } from "zustand";
 import { createCanvasNode, videoMetadata } from "@/lib/canvas/canvas-node-factory";
 import { replaceVideoContent } from "@/lib/canvas/video-node-result";
 import type { ComfyVideoOutput } from "@/services/api/comfy-workflow";
-import type { UploadedFile } from "@/services/file-storage";
+import { resolveMediaUrl, type UploadedFile } from "@/services/file-storage";
 import { storeGeneratedVideo } from "@/services/api/video";
 import type { CanvasConnection, CanvasNodeData } from "@/types/canvas";
 import { recoverComfyVideo } from "@/services/api/comfy-workflow";
 import { resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
 import { useGenerationTaskStore, type GenerationTask } from "@/stores/use-generation-task-store";
-import { useCanvasStore } from "./use-canvas-store";
+import { useCanvasStore, confirmVideoCommit } from "./use-canvas-store";
 
 type Transfer = { playbackUrl?: string; status: "saving" | "failed"; retry?: () => void };
 type NodeUpdater = (update: (nodes: CanvasNodeData[]) => CanvasNodeData[]) => void;
@@ -90,20 +90,28 @@ export function createVideoDelivery(projectId: string, nodeId: string, finish: (
         closed = true;
         set();
     };
-    const succeed = (video: UploadedFile) => {
-        if (closed) return;
+    const succeed = async (video: UploadedFile) => {
+        if (closed) return false;
+        const registry = useGenerationTaskStore.getState();
+        if (taskId) registry.checkpointVideo(taskId, video);
+        set({ playbackUrl: output?.playbackUrl, status: "saving" });
         finish(video);
-        if (taskId && useGenerationTaskStore.getState().tasks.some((task) => task.id === taskId && task.status === "failed")) {
-            useGenerationTaskStore.getState().setTaskStatus(taskId, "completed");
+        const saved = await confirmVideoCommit(projectId, nodeId, video.storageKey);
+        if (taskId) {
+            if (saved) registry.checkpointVideo(taskId);
+            const task = useGenerationTaskStore.getState().tasks.find(item => item.id === taskId);
+            if (!saved) registry.setTaskStatus(taskId, "unconfirmed");
+            else if (task?.status === "failed" || task?.status === "unconfirmed" || task?.status === "canceled") registry.setTaskStatus(taskId, "completed");
         }
         cancel();
+        return saved;
     };
     const fail = () => {
         if (closed || !output) return;
         set({ playbackUrl: output.playbackUrl, status: "failed", retry: () => {
             if (!output || useVideoDeliveries.getState()[key]?.status !== "failed") return;
             set({ playbackUrl: output.playbackUrl, status: "saving" });
-            void output.download().then((blob) => storeGeneratedVideo({ blob })).then(succeed, fail);
+            void output.download().then((blob) => storeGeneratedVideo({ blob })).then(succeed).catch(fail);
         } });
     };
     return { succeed, fail, cancel, onVideoOutput: (value: ComfyVideoOutput) => {
@@ -117,28 +125,69 @@ export function applyDeliveredVideo(node: CanvasNodeData, video: UploadedFile): 
     return replaceVideoContent(node, videoMetadata(video));
 }
 
+function ownsJob(node: CanvasNodeData, task: GenerationTask) {
+    const job = node.metadata?.comfyVideoJob;
+    const saved = task.videoRecovery?.job;
+    if (node.metadata?.videoRetry?.taskId && node.metadata.videoRetry.taskId !== task.id) return false;
+    return saved ? job?.promptId === saved.promptId && job.origin === saved.origin &&
+        (job.servicePath ?? "/") === (saved.servicePath ?? "/") && job.outputNodeId === saved.outputNodeId
+        : !!task.localVideo && node.metadata?.videoRetry?.taskId === task.id;
+}
+
+async function checkpointFile(task?: GenerationTask) {
+    if (!task?.localVideo) return;
+    const url = await resolveMediaUrl(task.localVideo.storageKey);
+    if (url) return { ...task.localVideo, url };
+}
+
+// Recover an exact local checkpoint before consulting the original backend. Never submit again.
+export async function recoverRecordedVideo(task: GenerationTask, config: AiConfig) {
+    const project = useCanvasStore.getState().openProject(task.projectId);
+    if (!project || project.summary) throw new Error("请先打开原画布");
+    const current = project.nodes.find(node => node.id === task.resultNodeId && ownsJob(node, task));
+    if (current?.metadata?.videoRetry && current.metadata.comfyVideoJob &&
+        (!current.metadata.storageKey || current.metadata.missingMedia || current.metadata.status !== "success")) {
+        return recoverTaskVideo(project.id, current, config);
+    }
+    return recoverSeparateVideo(task, config);
+}
+
 // A different job now owns the original node. Never replace it or borrow its settings.
 export async function recoverSeparateVideo(task: GenerationTask, config: AiConfig) {
-    const { id: taskId, videoRecovery: saved } = task;
-    if (!saved || saved.job.promptId !== task.backendId || !task.resultNodeId ||
+    const { id: taskId, videoRecovery: saved, projectId, resultNodeId } = task;
+    if ((!saved && !task.localVideo) || (saved && saved.job.promptId !== task.backendId) || !resultNodeId ||
         task.status === "running" || task.status === "queued") throw new Error("无法确认原任务");
     if (recovering.has(taskId)) return;
-    const { projectId, resultNodeId } = task;
     const project = () => useCanvasStore.getState().openProject(projectId);
-    if (!project()) throw new Error("原画布不存在");
+    if (!project() || project()?.summary) throw new Error("原画布不存在或未载入");
     recovering.set(taskId, { projectId, nodeId: resultNodeId });
     try {
-        const output = await recoverComfyVideo(resolveModelRequestConfig(config, saved.model), saved.workflowId, saved.job, saved.workflowUpdatedAt);
-        const video = await storeGeneratedVideo({ blob: await output.download() });
+        const registry = useGenerationTaskStore.getState();
+        const recovered = project()?.nodes.find(node =>
+            (task.localVideo ? task.localVideo.storageKey === node.metadata?.storageKey : ownsJob(node, task)) &&
+            node.metadata?.storageKey && !node.metadata.missingMedia && node.metadata.status === "success");
+        if (recovered && await resolveMediaUrl(recovered.metadata!.storageKey)) {
+            if (!await confirmVideoCommit(projectId, recovered.id, recovered.metadata!.storageKey!)) throw new Error("画布尚未保存，请重试保存");
+            registry.setTaskOutput(taskId, recovered.id);
+            registry.checkpointVideo(taskId);
+            registry.setTaskStatus(taskId, "completed");
+            return;
+        }
+        let video = await checkpointFile(task);
+        if (!video) {
+            if (!saved) throw new Error("未找到本地成片，已保留原任务");
+            const output = await recoverComfyVideo(resolveModelRequestConfig(config, saved.model, "video"), saved.workflowId, saved.job, saved.workflowUpdatedAt);
+            video = await storeGeneratedVideo({ blob: await output.download() });
+        }
         const current = project();
         if (!current) throw new Error("原画布不存在");
         const x = current.nodes.reduce((right, node) => Math.max(right, node.position.x + node.width), 0);
         const source = current.nodes.find(item => item.id === resultNodeId);
-        const node = createCanvasNode("video", { x, y: 0 }, { ...videoMetadata(video), comfyVideoJob: saved.job });
+        const node = createCanvasNode("video", { x, y: 0 }, { ...videoMetadata(video), comfyVideoJob: saved?.job });
         node.position = { x: x + 48, y: source?.position.y ?? 0 };
         node.title = task.title;
-        deliverVideoNodes(projectId, items => [...items, node]);
-        const registry = useGenerationTaskStore.getState();
+        const delivery = createVideoDelivery(projectId, node.id, () => deliverVideoNodes(projectId, items => [...items, node]), taskId);
+        if (!await delivery.succeed(video)) throw new Error("画布尚未保存，已保留本地成片");
         registry.setTaskOutput(taskId, node.id);
         registry.setTaskStatus(taskId, "completed");
     } finally {
@@ -153,21 +202,26 @@ export async function recoverTaskVideo(projectId: string, node: CanvasNodeData, 
     const key = videoDeliveryKey(projectId, node.id);
     if (useVideoDeliveries.getState()[key]) return useVideoDeliveries.getState()[key].retry?.();
     if (hasPendingCanvasWork(projectId, new Set([node.id]))) return;
+    const task = useGenerationTaskStore.getState().tasks.find(item => item.projectId === projectId && item.resultNodeId === node.id &&
+        item.backendId === job.promptId && (!retry.taskId || retry.taskId === item.id));
     const delivery = createVideoDelivery(projectId, node.id, (video) => {
         deliverVideoNodes(projectId, (nodes) => nodes.map((item) =>
             item.id === node.id && item.metadata?.comfyVideoJob?.promptId === job.promptId && item.metadata.videoRetry?.deliveryId === retry.deliveryId
                 ? applyDeliveredVideo(item, video) : item));
-        const registry = useGenerationTaskStore.getState();
-        const task = registry.tasks.find((task) => task.projectId === projectId && task.resultNodeId === node.id && task.backendId === job.promptId);
-        if (task) registry.setTaskStatus(task.id, "completed");
-    });
+    }, task?.id);
     recovering.set(key, { projectId, nodeId: node.id });
     try {
-        const output = await recoverComfyVideo(resolveModelRequestConfig(config, retry.options.model), retry.workflowId, job, retry.workflowUpdatedAt);
+        const local = await checkpointFile(task);
+        if (local) {
+            if (!await delivery.succeed(local)) throw new Error("画布尚未保存，已保留本地成片");
+            return;
+        }
+        const output = await recoverComfyVideo(resolveModelRequestConfig(config, retry.options.model, "video"), retry.workflowId, job, retry.workflowUpdatedAt);
         const current = useCanvasStore.getState().openProject(projectId)?.nodes.find((item) => item.id === node.id);
         if (current?.metadata?.comfyVideoJob?.promptId !== job.promptId || current.metadata.videoRetry?.deliveryId !== retry.deliveryId) return;
         delivery.onVideoOutput(output);
-        delivery.succeed(await storeGeneratedVideo({ blob: await output.download() }));
+        const video = await storeGeneratedVideo({ blob: await output.download() });
+        if (!await delivery.succeed(video)) throw new Error("画布尚未保存，已保留本地成片");
     } catch (error) { delivery.fail(); throw error; }
     finally { recovering.delete(key); }
 }
