@@ -48,7 +48,12 @@ let readyToWrite = false;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let queuedPersistState: PersistedCanvasState | null = null;
 let pendingWrite: { name: string; value: StorageValue<CanvasStore> } | null = null;
-let writing = false;
+let writes = Promise.resolve();
+function queueCanvasWrite(run: () => Promise<void>) {
+    const result = writes.then(run);
+    writes = result.catch(() => {});
+    return result;
+}
 let persistedProjects: CanvasProject[] = [];
 const commitListeners = new Set<(failed: boolean) => void>();
 
@@ -149,11 +154,14 @@ function setCanvasSaveStatus(status: ReturnType<typeof useCanvasSaveStatus.getSt
     else window.addEventListener("beforeunload", warnBeforeUnsavedClose);
 }
 
-export async function flushCanvasSave() {
+export function flushCanvasSave() {
+    return queueCanvasWrite(savePending);
+}
+
+async function savePending() {
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = null;
-    if (!readyToWrite || writing || !pendingWrite) return;
-    writing = true;
+    if (!readyToWrite || !pendingWrite) return;
     const task = pendingWrite;
     pendingWrite = null;
     setCanvasSaveStatus("saving");
@@ -182,9 +190,44 @@ export async function flushCanvasSave() {
             for (const check of commitListeners) check(true);
         }
     } finally {
-        writing = false;
         if (pendingWrite && !saveTimer && useCanvasSaveStatus.getState().status !== "failed") void flushCanvasSave();
     }
+}
+
+function importedProject(source: Partial<CanvasProject>): CanvasProject {
+    const now = new Date().toISOString();
+    return {
+        id: nanoid(), title: source.title || i18n.t("canvas.project.imported"),
+        createdAt: source.createdAt || now, updatedAt: now,
+        nodes: source.nodes || [], connections: source.connections || [],
+        chatSessions: source.chatSessions || [], activeChatId: source.activeChatId || null,
+        backgroundMode: source.backgroundMode || "lines", showImageInfo: source.showImageInfo || false,
+        viewport: source.viewport || initialViewport,
+    };
+}
+
+// A ZIP is invisible to the UI until all media and all projects commit together.
+export function importCanvasProjects(sources: Partial<CanvasProject>[], media: ReadonlyMap<string, Blob>) {
+    return queueCanvasWrite(async () => {
+        await savePending();
+        if (!readyToWrite || pendingWrite) throw new Error("CANVAS_NOT_SAVED");
+        const added = sources.map(importedProject).reverse();
+        setCanvasSaveStatus("saving");
+        try {
+            loadedDirectory = await commitProjectDirectory(CANVAS_STORE_KEY, loadedDirectory, persistedProjects, [...added, ...persistedProjects], undefined, media);
+            persistedProjects = [...added, ...persistedProjects];
+            // Rebase edits made while IndexedDB was writing the ZIP on top of the new directory.
+            const projects = [...added, ...useCanvasStore.getState().projects];
+            if (!hasQueuedEdits()) queuedPersistState = { projects };
+            useCanvasStore.setState({ projects });
+        } finally {
+            if (!hasQueuedEdits()) setCanvasSaveStatus("saved");
+        }
+    });
+}
+
+function hasQueuedEdits() {
+    return pendingWrite !== null;
 }
 
 const canvasStorage: PersistStorage<CanvasStore> = {
@@ -244,20 +287,7 @@ export const useCanvasStore = create<CanvasStore>()(
                 return id;
             },
             importProject: (source) => {
-                const now = new Date().toISOString();
-                const project: CanvasProject = {
-                    id: nanoid(),
-                    title: source.title || i18n.t("canvas.project.imported"),
-                    createdAt: source.createdAt || now,
-                    updatedAt: now,
-                    nodes: source.nodes || [],
-                    connections: source.connections || [],
-                    chatSessions: source.chatSessions || [],
-                    activeChatId: source.activeChatId || null,
-                    backgroundMode: source.backgroundMode || "lines",
-                    showImageInfo: source.showImageInfo || false,
-                    viewport: source.viewport || initialViewport,
-                };
+                const project = importedProject(source);
                 set((state) => ({ projects: [project, ...state.projects] }));
                 return project.id;
             },

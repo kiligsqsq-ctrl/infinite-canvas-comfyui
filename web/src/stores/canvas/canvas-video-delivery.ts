@@ -10,7 +10,7 @@ import { resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-st
 import { useGenerationTaskStore, type GenerationTask } from "@/stores/use-generation-task-store";
 import { useCanvasStore, confirmVideoCommit } from "./use-canvas-store";
 
-type Transfer = { playbackUrl?: string; status: "saving" | "failed"; retry?: () => void };
+type Transfer = { playbackUrl?: string; status: "saving" | "failed"; retry?: () => Promise<void> };
 type NodeUpdater = (update: (nodes: CanvasNodeData[]) => CanvasNodeData[]) => void;
 const writers = new Map<string, NodeUpdater>();
 const recovering = new Map<string, { projectId: string; nodeId: string }>();
@@ -18,6 +18,27 @@ type EdgeUpdater = (update: (edges: CanvasConnection[]) => CanvasConnection[]) =
 const edgeWriters = new Map<string, EdgeUpdater>();
 export const useVideoDeliveries = create<Record<string, Transfer>>(() => ({}));
 export const videoDeliveryKey = (projectId: string, nodeId: string) => JSON.stringify([projectId, nodeId]);
+
+// Recovery has no generation controller. All entry points share a download-only
+// controller, removed before local storage starts so Cancel cannot interrupt a commit.
+export const useVideoDownloads = create<Record<string, AbortController>>(() => ({}));
+async function downloadAgain(output: ComfyVideoOutput, id: string) {
+    if (useVideoDownloads.getState()[id]) throw new Error("正在找回原成片。");
+    const controller = new AbortController();
+    useVideoDownloads.setState({ [id]: controller });
+    try {
+        const blob = await output.download(controller.signal);
+        controller.signal.throwIfAborted();
+        return blob;
+    } catch (error) {
+        if (controller.signal.aborted) throw new Error("已停止下载，仍可找回原成片。");
+        throw error;
+    } finally {
+        const remaining = { ...useVideoDownloads.getState() };
+        delete remaining[id];
+        useVideoDownloads.setState(remaining, true);
+    }
+}
 
 export function hasPendingCanvasWork(projectId: string, nodeIds?: ReadonlySet<string>) {
     const matches = (id?: string) => !nodeIds || (!!id && nodeIds.has(id));
@@ -108,10 +129,13 @@ export function createVideoDelivery(projectId: string, nodeId: string, finish: (
     };
     const fail = () => {
         if (closed || !output) return;
-        set({ playbackUrl: output.playbackUrl, status: "failed", retry: () => {
+        set({ playbackUrl: output.playbackUrl, status: "failed", retry: async () => {
             if (!output || useVideoDeliveries.getState()[key]?.status !== "failed") return;
             set({ playbackUrl: output.playbackUrl, status: "saving" });
-            void output.download().then((blob) => storeGeneratedVideo({ blob })).then(succeed).catch(fail);
+            try {
+                const blob = await downloadAgain(output, taskId ?? key);
+                await succeed(await storeGeneratedVideo({ blob }));
+            } catch { fail(); }
         } });
     };
     return { succeed, fail, cancel, onVideoOutput: (value: ComfyVideoOutput) => {
@@ -177,7 +201,7 @@ export async function recoverSeparateVideo(task: GenerationTask, config: AiConfi
         if (!video) {
             if (!saved) throw new Error("未找到本地成片，已保留原任务");
             const output = await recoverComfyVideo(resolveModelRequestConfig(config, saved.model, "video"), saved.workflowId, saved.job, saved.workflowUpdatedAt);
-            video = await storeGeneratedVideo({ blob: await output.download() });
+            video = await storeGeneratedVideo({ blob: await downloadAgain(output, taskId) });
         }
         const current = project();
         if (!current) throw new Error("原画布不存在");
@@ -220,7 +244,7 @@ export async function recoverTaskVideo(projectId: string, node: CanvasNodeData, 
         const current = useCanvasStore.getState().openProject(projectId)?.nodes.find((item) => item.id === node.id);
         if (current?.metadata?.comfyVideoJob?.promptId !== job.promptId || current.metadata.videoRetry?.deliveryId !== retry.deliveryId) return;
         delivery.onVideoOutput(output);
-        const video = await storeGeneratedVideo({ blob: await output.download() });
+        const video = await storeGeneratedVideo({ blob: await downloadAgain(output, task?.id ?? key) });
         if (!await delivery.succeed(video)) throw new Error("画布尚未保存，已保留本地成片");
     } catch (error) { delivery.fail(); throw error; }
     finally { recovering.delete(key); }

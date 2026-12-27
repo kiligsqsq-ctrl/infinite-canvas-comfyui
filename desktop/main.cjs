@@ -19,6 +19,7 @@ const { assertLocalTarget } = require("./local-network.cjs");
 
 const APP_ORIGIN = "app://infinite-canvas";
 const LOCAL_PROXY_ORIGIN = "canvas-local://proxy";
+const localDownloads = new Map();
 const UPDATE_CHANNEL = "desktop:update-status";
 const UPDATE_INTERVAL_MS = 4 * 60 * 60 * 1000;
 const APP_PERMISSIONS = new Set(["clipboard-read", "clipboard-sanitized-write", "local-network", "local-network-access", "loopback-network"]);
@@ -76,6 +77,17 @@ app.whenReady().then(async () => {
     log.initialize();
     await protocol.handle("app", handleAppRequest);
     await protocol.handle("canvas-local", handleLocalProxyRequest);
+    // Canceling a custom-scheme request may not fire its Request.signal, even
+    // before headers arrive. Forward the browser's terminal event to net.fetch.
+    const downloads = { urls: [LOCAL_PROXY_ORIGIN + "/*"] };
+    session.defaultSession.webRequest.onErrorOccurred(downloads, ({ url, method }) => {
+        if (method !== "GET") return;
+        localDownloads.get(url)?.abort();
+        localDownloads.delete(url);
+    });
+    session.defaultSession.webRequest.onCompleted(downloads, ({ url, method }) => {
+        if (method === "GET") localDownloads.delete(url);
+    });
     configurePermissions();
     registerIpc();
     createWindow();
@@ -221,10 +233,13 @@ function proxyPreflightResponse(request) {
 async function proxyLocalRequest(request, requestUrl) {
     const value = requestUrl.searchParams.get("url") || "";
     try {
+        const download = request.method === "GET" && requestUrl.searchParams.has("transfer") ? new AbortController() : null;
+        if (download) localDownloads.set(request.url, download);
         const target = await assertLocalTarget(value);
         const headers = new Headers(request.headers);
         for (const name of ["host", "origin", "referer", "cookie", "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-user"]) headers.delete(name);
-        const init = { method: request.method, headers, redirect: "error" };
+        const signal = download ? AbortSignal.any([request.signal, download.signal]) : request.signal;
+        const init = { method: request.method, headers, redirect: "error", signal };
         if (!["GET", "HEAD"].includes(request.method)) {
             init.body = request.body;
             init.duplex = "half";

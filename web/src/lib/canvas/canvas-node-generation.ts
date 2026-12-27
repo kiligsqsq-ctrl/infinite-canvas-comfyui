@@ -38,9 +38,21 @@ export async function shouldIncludeAllVideoReferences(config: AiConfig) {
     return Boolean(preset && isH3PromptEnhancedWorkflow(preset.workflow));
 }
 
+// Read the entire number first: a regex that backtracks into "1080p" can
+// accidentally interpret "108" as the ordinal of a reference.
+export function hasUnboundReferenceLabel(prompt: string, imagesOnly = false) {
+    const text = prompt.replace(/@\[node:[^\]]+\]/g, " ");
+    const labels = imagesOnly ? /(?:图片|\bimage)\s*\d+/gi : /(?:图片|视频|音频|\b(?:image|video|audio))\s*\d+/gi;
+    for (const match of text.matchAll(labels)) {
+        const tail = text.slice(match.index + match[0].length);
+        if (!/^(?:\.\d|\s*(?:秒|分钟|帧|(?:s|secs?|seconds?|mins?|minutes?|frames?|fps|p|k|mp|k?hz)\b|[:：x×]\s*\d))/i.test(tail)) return true;
+    }
+    return false;
+}
+
 export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string, includeAllConnected = false, inputs = buildNodeGenerationInputs(nodeId, nodes, connections)): NodeGenerationContext {
     const sourceNode = nodes.find((node) => node.id === nodeId);
-    if (includeAllConnected || hasStableVideoReferences(sourceNode)) {
+    if (includeAllConnected || hasStableVideoReferences(sourceNode) || sourceNode?.type === CanvasNodeType.Image) {
         const sources = getGenerationResourceNodes(nodeId, nodes, connections, true);
         const stale = sources.find(({ type, metadata }) =>
             metadata?.status === "loading" || (type === CanvasNodeType.Video && metadata?.status === "error" && metadata.content));
@@ -56,7 +68,7 @@ export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData
     if (upstreamText) prompt = `${prompt}\n\n${upstreamText}`;
     if (includeAllConnected || hasStableVideoReferences(sourceNode) || prompt.includes("@[node:")) {
         if (prompt.includes("@【")) throw new Error(i18n.t("canvas.disconnectedReference"));
-        if (includeAllConnected && /(?:图片|视频|音频|\b(?:image|video|audio))\s*\d+(?!\d|\.\d|\s*(?:秒|分钟|帧|s\b|secs?\b|seconds?\b|mins?\b|minutes?\b|frames?\b))/i.test(prompt.replace(/@\[node:[^\]]+\]/g, ""))) {
+        if (includeAllConnected && hasUnboundReferenceLabel(prompt)) {
             throw new Error(i18n.t("canvas.legacyReferenceLabel"));
         }
         const counts = { image: 0, video: 0, audio: 0, text: 0 };

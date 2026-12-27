@@ -5,6 +5,7 @@ import { buildImageReferencePromptText, imageReferenceLabel } from "@/lib/image-
 import { isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
 import type { WorkflowReferenceRoute } from "@/lib/canvas/comfy-reference-plan";
 import { compileWorkflowPlan } from "@/lib/canvas/comfy-execution-plan";
+import { videoSizePolicy } from "@/lib/canvas/comfy-workflow-bindings";
 import { validatePictureReferences, validateWorkflowMapping } from "@/lib/canvas/comfy-workflow-mapping";
 import { writesVideoInPlace } from "@/lib/canvas/video-node-result";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
@@ -71,25 +72,7 @@ export async function buildCanvasGenerationPreview({
     const includeAllConnected = mode === "video" && Boolean(preset && isH3PromptEnhancedWorkflow(preset.workflow));
     const allInputs = buildNodeGenerationInputs(nodeId, nodes, connections);
     const context = buildNodeGenerationContext(nodeId, nodes, connections, prompt, includeAllConnected, allInputs);
-    const inputs = includeAllConnected ? allInputs : selectedInputs(sourceNode, prompt, allInputs);
-    const ownImage: NodeGenerationInput[] =
-        mode === "image" && sourceNode?.type === CanvasNodeType.Image && sourceNode.metadata?.content
-            ? [
-                  {
-                      nodeId: sourceNode.id,
-                      type: "image",
-                      title: sourceNode.title,
-                      image: {
-                          id: sourceNode.id,
-                          name: sourceNode.title || `image-${sourceNode.id}.png`,
-                          type: sourceNode.metadata.mimeType || "image/png",
-                          dataUrl: sourceNode.metadata.content,
-                          storageKey: sourceNode.metadata.storageKey,
-                      },
-                  },
-              ]
-            : [];
-    const combined = ownImage.length ? [...ownImage, ...inputs.filter((input) => input.type === "text")] : inputs;
+    const combined = includeAllConnected ? allInputs : selectedInputs(sourceNode, prompt, allInputs);
     const counts = { image: 0, video: 0, audio: 0, text: 0 };
     const references: CanvasGenerationPreviewReference[] = combined.map((input) => {
         const index = counts[input.type]++;
@@ -151,7 +134,12 @@ export async function buildCanvasGenerationPreview({
     const hasAudio = output?.class_type === "VHS_VideoCombine" ? Array.isArray(output.inputs.audio) : undefined;
     const parameters = previewParameters(mode, generationConfig, hasAudio);
     if (imageSize) parameters[1].value = imageSize;
-    if (mode === "video" && preset?.mapping.fixedDuration && !preset.mapping.duration) parameters[0].value = "使用工作流固定时长";
+    if (mode === "video" && preset) {
+        const policy = videoSizePolicy(preset.mapping, generationConfig.size);
+        if (preset.mapping.fixedDuration && !preset.mapping.duration) parameters[0].value = "使用工作流固定时长";
+        if (policy.ratio) parameters[1].value = policy.ratio;
+        if (policy.resolution) parameters[2].value = policy.resolution;
+    }
     return {
         nodeId,
         mode,

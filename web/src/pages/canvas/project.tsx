@@ -47,7 +47,7 @@ import { CanvasSidePanel } from "@/components/canvas/canvas-side-panel";
 import { CanvasZoomControls } from "@/components/canvas/canvas-zoom-controls";
 import { useCanvasOps } from "@/pages/canvas/hooks/use-canvas-ops";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
-import { stopRegisteredGeneration, useGenerationTaskStore } from "@/stores/use-generation-task-store";
+import { needsVideoRecovery, stopRegisteredGeneration, useGenerationTaskStore } from "@/stores/use-generation-task-store";
 import { usePluginHost } from "@/pages/canvas/hooks/use-plugin-host";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
@@ -1784,7 +1784,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     onRetryTask={(originNodeId, taskId) => {
                         const node = nodesRef.current.find((item) => item.id === originNodeId);
                         const task = useGenerationTaskStore.getState().tasks.find((item) => item.id === taskId);
-                        if (task?.status === "unconfirmed" && (task.localVideo || task.videoRecovery)) {
+                        if (task && needsVideoRecovery(task)) {
                             void recoverRecordedVideo(task, effectiveConfig).catch(error => message.warning(error.message));
                             return;
                         }

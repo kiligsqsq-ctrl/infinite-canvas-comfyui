@@ -7,12 +7,10 @@ import { nanoid } from "nanoid";
 
 import { mapCanvasMedia, MissingCanvasMediaError, validateCanvasImport } from "@/lib/canvas/validate-canvas-import";
 import { readZip } from "@/lib/zip";
-import { setMediaBlob } from "@/services/file-storage";
-import { setImageBlob } from "@/services/image-storage";
 import { CanvasDeleteProjectsDialog } from "@/components/canvas/canvas-delete-projects-dialog";
 import { CanvasProjectCard } from "@/components/canvas/canvas-project-card";
 import type { CanvasExportFile } from "@/types/canvas-export";
-import { useCanvasStore, useCanvasSaveStatus } from "@/stores/canvas/use-canvas-store";
+import { importCanvasProjects, useCanvasStore, useCanvasSaveStatus } from "@/stores/canvas/use-canvas-store";
 import { CanvasRefreshShell } from "@/components/canvas/canvas-refresh-shell";
 import { CanvasProjectHistory } from "@/components/canvas/canvas-project-history";
 import { CanvasStorageUsage } from "@/components/canvas/canvas-storage-usage";
@@ -38,6 +36,7 @@ export default function CanvasPage() {
     const selectedIds = useCanvasUiStore((state) => state.selectedProjectIds);
     const setDeleteIds = useCanvasUiStore((state) => state.setDeleteProjectIds);
     const [keyword, setKeyword] = useState("");
+    const [importing, setImporting] = useState(false);
     const [sortMode, setSortMode] = useState<ProjectSortMode>("updated");
 
     const mode = searchParams.get("mode");
@@ -46,14 +45,17 @@ export default function CanvasPage() {
     };
     const createAndEnter = () => enterProject(createProject(t("canvas.defaultTitle", { count: projects.length + 1 })));
     const importCanvas = async (file?: File) => {
-        if (!file) return;
+        if (!file || importing) return;
+        setImporting(true);
+        let saving = false;
         try {
             const zip = await readZip(file);
             const projectFile = zip.get("projects.json");
             if (!projectFile) throw new Error("missing projects.json");
             const data = JSON.parse(await projectFile.text()) as CanvasExportFile;
             validateCanvasImport(data, zip);
-            const restored = await Promise.all(data.projects.map(async ({ project, files }) => {
+            const media = new Map<string, Blob>();
+            const restored = data.projects.map(({ project, files }) => {
                 const keys = new Map<string, string>();
                 const remapKey = (old: string) => {
                     const key = keys.get(old) ?? `${old.split(":")[0]}:${nanoid()}`;
@@ -63,18 +65,25 @@ export default function CanvasPage() {
                 const imported = mapCanvasMedia(project, remapKey) as typeof project;
                 for (const item of files) {
                     const blob = zip.get(item.path);
-                    if (!blob || !/^(image|video|audio|file):.+/.test(item.storageKey) || blob.size !== item.bytes) throw new Error("Invalid file declared by project backup");
+                    if (!blob) throw new MissingCanvasMediaError(item.storageKey);
                     const key = remapKey(item.storageKey);
                     const typedBlob = blob.type ? blob : blob.slice(0, blob.size, item.mimeType);
-                    await (key.startsWith("image:") ? setImageBlob(key, typedBlob) : setMediaBlob(key, typedBlob));
+                    if (media.has(key)) throw new Error("DUPLICATE_MEDIA");
+                    media.set(key, typedBlob);
                 }
                 return imported;
-            }));
-            restored.forEach(importProject);
+            });
+            saving = true;
+            await importCanvasProjects(restored, media);
             message.success(t("canvas.imported", { count: data.projects.length }));
         } catch (error) {
-            message.error(error instanceof MissingCanvasMediaError ? error.message : t("canvas.importFailed"));
+            if (error instanceof MissingCanvasMediaError) message.error(error.message);
+            else if (!saving) message.error(t("canvas.importFailed"));
+            else if (error instanceof Error && error.name === "QuotaExceededError") message.error(t("canvas.importStorageFull"));
+            else if (error instanceof Error && error.message === "CANVAS_STORAGE_CHANGED") message.error(t("canvas.importConflict"));
+            else message.error(t("canvas.importSaveFailed"));
         } finally {
+            setImporting(false);
             if (inputRef.current) inputRef.current.value = "";
         }
     };
@@ -126,7 +135,7 @@ export default function CanvasPage() {
                                 {t("canvas.deleteAll")}
                             </Button>
                         ) : null}
-                        <Button disabled={!hydrated} icon={<FileUp className="size-4" />} onClick={() => inputRef.current?.click()}>
+                        <Button disabled={!hydrated} loading={importing} icon={<FileUp className="size-4" />} onClick={() => inputRef.current?.click()}>
                             {t("canvas.import")}
                         </Button>
                         <Button disabled={!hydrated} type="primary" icon={<Plus className="size-4" />} onClick={createAndEnter}>

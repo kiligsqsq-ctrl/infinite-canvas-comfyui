@@ -5,6 +5,13 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## v0.6.4 — references, recovery and local storage
+
+- **Image reference identity:** Connect A to a populated B. The editor, @ picker, preview and request must all use B; an empty target must use A. Connect two images, mention one, move both, copy their group and reopen the project. Removed references must block; legacy numbered prompts with multiple images require preview.
+- **H3 input and size:** Try both enhancement modes with mixed images, video soundtracks and independent audio. Compare both sampling stages and the enhancement inputs. Try 4K, 1080p, 16:9 and 24fps in the prompt; bare reference numbers still need binding. Remove each size binding in turn, confirm submission is blocked, then opt into fixed values. Verify preset and custom dimensions do not override a fixed setting.
+- **Completed output:** Interrupt the first download and reopen the project. Retry must fetch the original result, not send another generation. Stop a recovery and start it again. A transfer with progress must continue; a 90-second stall must release the node. Bulk clear must keep unfinished recovery records.
+- **Storage:** Import a multi-project ZIP with mixed media, reopen it, and verify import failure leaves no new project or media. Edit another canvas while importing. In two tabs complete separate tasks and recover a video; after reopening, check that stale and removed entries do not overwrite newer records.
+
 ## v0.6.3 local stability changes
 
 - **References and retries:** Restore a red history entry over a blue batch primary, reopen the project and compare the node, mention preview, receipt and actual ComfyUI inputs. Reordered or replaced files, deleted channels and reclassified models must not silently reroute a retry.

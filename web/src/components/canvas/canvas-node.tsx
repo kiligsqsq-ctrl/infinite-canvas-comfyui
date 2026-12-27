@@ -14,7 +14,7 @@ import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-refer
 import { useTranslation } from "react-i18next";
 import { useParams } from "react-router-dom";
 import { useGenerationTaskStore } from "@/stores/use-generation-task-store";
-import { recoverTaskVideo, deliverVideoNodes, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
+import { recoverTaskVideo, deliverVideoNodes, useVideoDeliveries, useVideoDownloads, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
 import { useEffectiveConfig } from "@/stores/use-config-store";
 import { resolveMediaUrl, uploadMediaFile } from "@/services/file-storage";
 import { uploadImage } from "@/services/image-storage";
@@ -661,6 +661,7 @@ function VideoNodeContent({ node, theme, onRetry }: NodeContentRendererProps) {
     const { id = "" } = useParams<{ id: string }>();
     const config = useEffectiveConfig();
     const transfer = useVideoDeliveries((state) => state[videoDeliveryKey(id, node.id)]);
+    const download = useVideoDownloads(state => state[node.metadata?.videoRetry?.taskId ?? ""] ?? state[videoDeliveryKey(id, node.id)]);
     const [playing, setPlaying] = useState<{ url: string; deliveryId: string }>();
     const [readyUrl, setReadyUrl] = useState<string>();
     const [recovering, setRecovering] = useState(false);
@@ -746,7 +747,8 @@ function VideoNodeContent({ node, theme, onRetry }: NodeContentRendererProps) {
             {transfer ? (
                 <div className="absolute left-2 top-2 rounded bg-black/75 px-2 py-1 text-xs text-white" role="status">
                     {transfer.status === "failed" ? t("canvas.videoSaveFailed") : readyUrl && readyUrl === source ? t("canvas.videoPlayableSaving") : t("canvas.videoOutputSaving")}
-                    {transfer.retry ? <button type="button" className="ml-2 underline" onClick={(event) => { event.stopPropagation(); transfer.retry?.(); }}>{t("canvas.retrySave")}</button> : null}
+                    {download && <button type="button" className="ml-2 underline" onClick={event => { event.stopPropagation(); download.abort(); }}>停止下载</button>}
+                    {transfer.retry ? <button type="button" className="ml-2 underline" onClick={(event) => { event.stopPropagation(); void transfer.retry?.(); }}>{t("canvas.retrySave")}</button> : null}
                 </div>
             ) : loading || failed ? (
                 <div className="absolute left-2 top-2 max-w-[70%] rounded bg-black/75 px-2 py-1 text-xs text-white" role="status" title={node.metadata?.errorDetails} onMouseDown={(event) => event.stopPropagation()}>

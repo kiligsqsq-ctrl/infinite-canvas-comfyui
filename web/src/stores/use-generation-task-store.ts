@@ -1,8 +1,8 @@
 import { nanoid } from "nanoid";
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
+import { createJSONStorage, persist, type PersistStorage } from "zustand/middleware";
 
-import { localForageStorage, primaryLocalForageStorage } from "@/lib/localforage-storage";
+import { archiveLocalRecord, localForageStorage, primaryLocalForageStorage, updateLocalRecord } from "@/lib/localforage-storage";
 import type { CanvasGenerationMode, CanvasNodeData } from "@/types/canvas";
 import type { ComfyVideoJob } from "@/services/api/comfy-workflow";
 import type { UploadedFile } from "@/services/file-storage";
@@ -31,6 +31,15 @@ export type GenerationTask = {
     localVideo?: Omit<UploadedFile, "url">;
 };
 
+// Pre-upgrade failed jobs did not record the hand-off. Try the original job first;
+// only an explicit new generation should risk computing an existing video twice.
+export function needsVideoRecovery(task: GenerationTask) {
+    if (task.status === "canceled") return !!task.localVideo || task.videoRecovery?.job.outputReady === true;
+    if (task.status !== "failed" && task.status !== "unconfirmed") return false;
+    return !!task.localVideo || Boolean(task.videoRecovery &&
+        (task.status === "unconfirmed" || task.videoRecovery.job.outputReady !== false));
+}
+
 type GenerationTaskStore = {
     tasks: GenerationTask[];
     archiveHead?: string;
@@ -44,6 +53,41 @@ type GenerationTaskStore = {
 
 let taskHistoryReady = false;
 let changedDuringLoad = false;
+const taskKey = "infinite-canvas:generation_tasks";
+type History = Pick<GenerationTaskStore, "tasks" | "archiveHead">;
+let previous: History = { tasks: [] };
+const restoredFrom = new WeakMap<GenerationTask, GenerationTask>();
+
+// Only this window's edits are authoritative. In particular, "unconfirmed" on
+// rehydration is a local observation, not a reason to overwrite another tab's job.
+export function mergeTaskChanges(before: History, disk: History, after: History): History {
+    const old = new Map(before.tasks.map(task => [task.id, task]));
+    const next = new Map(after.tasks.map(task => [task.id, task]));
+    const stored = new Map(disk.tasks.map(task => [task.id, task]));
+    if (stored.size !== disk.tasks.length || old.size !== before.tasks.length || next.size !== after.tasks.length) throw new Error("DUPLICATE_TASK");
+    const unchanged = (prior: GenerationTask) => JSON.stringify(stored.get(prior.id)) === JSON.stringify(restoredFrom.get(prior) ?? prior);
+    const added = after.tasks.filter(task => !old.has(task.id) && !stored.has(task.id));
+    const existing = disk.tasks.flatMap(task => {
+        const prior = old.get(task.id);
+        const edited = next.get(task.id);
+        if (!prior || prior === edited || !unchanged(prior)) return [task];
+        return edited ? [edited] : [];
+    });
+    return { tasks: [...added, ...existing], archiveHead: disk.archiveHead };
+}
+
+const taskStorage: PersistStorage<History> = {
+    ...createJSONStorage<History>(() => localForageStorage)!,
+    setItem(name, { state, version }) {
+        if (!taskHistoryReady) { changedDuringLoad = true; return; }
+        return updateLocalRecord(name, raw => {
+            const stored = raw === null ? { state: { tasks: [] } } : JSON.parse(raw);
+            if (stored.version != null && stored.version !== version) throw new Error("TASK_VERSION_CHANGED");
+            return JSON.stringify({ state: mergeTaskChanges(previous, stored.state, state), version });
+        }, () => { previous = state; });
+    },
+};
+
 export const useGenerationTaskStore = create<GenerationTaskStore>()(
     persist(
         (set) => ({
@@ -67,17 +111,12 @@ export const useGenerationTaskStore = create<GenerationTaskStore>()(
                 } : task),
             })),
             removeTask: (id) => set((state) => ({ tasks: state.tasks.filter((task) => task.id !== id) })),
-            clearFinished: (projectId) => set((state) => ({ tasks: state.tasks.filter((task) => task.projectId !== projectId || task.status === "queued" || task.status === "running" || task.status === "unconfirmed") })),
+            clearFinished: (projectId) => set((state) => ({ tasks: state.tasks.filter((task) => task.projectId !== projectId || task.status === "queued" || task.status === "running" || task.status === "unconfirmed" || needsVideoRecovery(task)) })),
         }),
         {
-            name: "infinite-canvas:generation_tasks",
-            storage: createJSONStorage(() => ({
-                ...localForageStorage,
-                setItem(name, value) {
-                    if (taskHistoryReady) return localForageStorage.setItem(name, value);
-                    changedDuringLoad = true;
-                },
-            })),
+            name: taskKey,
+            storage: taskStorage,
+            partialize: ({ tasks, archiveHead }) => ({ tasks, archiveHead }),
             onRehydrateStorage: () => {
                 taskHistoryReady = false;
                 return (_state, error) => {
@@ -91,10 +130,14 @@ export const useGenerationTaskStore = create<GenerationTaskStore>()(
             },
             merge: (persisted, current) => {
                 const started = new Set(current.tasks.map(task => task.id));
-                const tasks = ((persisted as Partial<GenerationTaskStore> | undefined)?.tasks || []).filter(task => !started.has(task.id)).map((task) =>
-                    task.status === "queued" || task.status === "running" ? { ...task, status: "unconfirmed" as const, updatedAt: new Date().toISOString() } : task,
-                );
-                return { ...current, archiveHead: (persisted as Partial<GenerationTaskStore> | undefined)?.archiveHead, tasks: [...current.tasks, ...tasks] };
+                const tasks = ((persisted as Partial<GenerationTaskStore> | undefined)?.tasks || []).filter(task => !started.has(task.id)).map(task => {
+                    if (task.status !== "queued" && task.status !== "running") return task;
+                    const restored = { ...task, status: "unconfirmed" as const, updatedAt: new Date().toISOString() };
+                    restoredFrom.set(restored, task);
+                    return restored;
+                });
+                previous = { tasks, archiveHead: (persisted as History | undefined)?.archiveHead };
+                return { ...current, archiveHead: previous.archiveHead, tasks: [...current.tasks, ...tasks] };
             },
         },
     ),
@@ -109,26 +152,37 @@ export async function readTaskArchive(key: string): Promise<TaskArchive> {
     return JSON.parse(raw);
 }
 
+const isArchivable = (task: GenerationTask) => task.status === "completed" || (task.status === "canceled" && !needsVideoRecovery(task));
 let archiving = false;
 export async function archiveFinishedTasks() {
-    if (archiving) return;
+    if (archiving || !taskHistoryReady || useGenerationTaskStore.getState().tasks.filter(isArchivable).length <= 500) return;
     archiving = true;
     try {
-        for (;;) {
-            const { tasks, archiveHead } = useGenerationTaskStore.getState();
-            if (tasks.length <= 500) break;
-            const finished = tasks.filter(t => t.status === "completed" || t.status === "canceled");
-            if (finished.length <= 500) break;
-            const page = finished.slice(-100);
-            const key = archivePrefix + nanoid();
-            // Publish only after storage succeeds. Keep failed, unconfirmed and active jobs live.
-            await primaryLocalForageStorage.setItem(key, JSON.stringify({ tasks: page, older: archiveHead }));
-            const latest = useGenerationTaskStore.getState();
-            const selected = new Set(page);
-            const remaining = latest.tasks.filter(task => !selected.has(task));
-            if (latest.tasks.length - remaining.length !== page.length || archiveHead !== latest.archiveHead) break;
-            useGenerationTaskStore.setState({ tasks: remaining, archiveHead: key });
-        }
+        const archived = new Set<string>();
+        let head: string | undefined;
+        await archiveLocalRecord(taskKey, raw => {
+            const record = JSON.parse(raw);
+            if ((record.version ?? 0) !== 0) throw new Error("TASK_VERSION_CHANGED");
+            const state: History = record.state;
+            const finished = state.tasks.filter(isArchivable);
+            const pages = new Map<string, string>();
+            head = state.archiveHead;
+            while (finished.length > 500) {
+                const tasks = finished.splice(-100);
+                const key = archivePrefix + nanoid();
+                pages.set(key, JSON.stringify({ tasks, older: head }));
+                tasks.forEach(task => archived.add(task.id));
+                head = key;
+            }
+            if (!pages.size) return;
+            state.tasks = state.tasks.filter(task => !archived.has(task.id));
+            state.archiveHead = head;
+            return { value: JSON.stringify(record), pages };
+        });
+        if (archived.size) useGenerationTaskStore.setState(state => ({
+            tasks: state.tasks.filter(task => !archived.has(task.id) || !isArchivable(task)),
+            archiveHead: head,
+        }));
     } finally { archiving = false; }
 }
 

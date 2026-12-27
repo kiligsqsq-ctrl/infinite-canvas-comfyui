@@ -20,7 +20,7 @@ export type ComfyMediaReference = {
     blob?: Blob;
 };
 
-export type ComfyVideoJob = { promptId: string; pendingClientId?: string; origin: string; servicePath?: string; outputNodeId?: string };
+export type ComfyVideoJob = { promptId: string; pendingClientId?: string; origin: string; servicePath?: string; outputNodeId?: string; outputReady?: boolean };
 
 function unconfirmed(message: string) {
     const error = new Error(message);
@@ -158,10 +158,9 @@ export async function runComfyWorkflow({ workflowId, workflowUpdatedAt, capabili
         if (signal?.aborted) { onCancelUnconfirmed?.(""); signal.throwIfAborted(); }
         throw error;
     }
-    if (capability === "video") {
-        const service = new URL(comfyUrl);
-        onVideoJob?.({ promptId, origin: service.origin, servicePath: service.pathname, outputNodeId });
-    }
+    const service = new URL(comfyUrl);
+    const job = { promptId, origin: service.origin, servicePath: service.pathname, outputNodeId };
+    if (capability === "video") onVideoJob?.({ ...job, outputReady: false });
     let canceling: Promise<boolean> | undefined;
     const cancelListener = () => { canceling ??= cancelComfyPrompt(comfyUrl, headers, promptId); };
     if (signal?.aborted) cancelListener();
@@ -169,9 +168,11 @@ export async function runComfyWorkflow({ workflowId, workflowUpdatedAt, capabili
 
     try {
         const outputFile = await waitForComfyOutput(comfyUrl, headers, promptId, mapping.outputNodeId, capability, signal, completion, onJobState);
+        // Persist the hand-off before the first byte: transfer failures are not generation failures.
+        if (capability === "video") onVideoJob?.({ ...job, outputReady: true });
         const query = new URLSearchParams({ filename: outputFile.filename, subfolder: outputFile.subfolder || "", type: outputFile.type || "output" });
         const viewUrl = `${comfyUrl}/view?${query.toString()}`;
-        const download = async (downloadSignal?: AbortSignal) => (await axios.get<Blob>(viewUrl, { headers, responseType: "blob", signal: downloadSignal })).data;
+        const download = (downloadSignal?: AbortSignal) => downloadOutput(viewUrl, headers, downloadSignal);
         signal?.removeEventListener("abort", cancelListener);
         if (capability === "video" && onVideoOutput) onVideoOutput({ playbackUrl: config.apiKey ? undefined : localMediaPlaybackUrl(viewUrl), download });
         try {
@@ -204,8 +205,41 @@ export async function recoverComfyVideo(config: AiConfig, workflowId: string, jo
     if (!file) throw new Error("没有找到可确认的成片，请检查任务状态和原输出节点。");
     const query = new URLSearchParams({ filename: file.filename, subfolder: file.subfolder || "", type: file.type || "output" });
     const viewUrl = `${comfyUrl}/view?${query.toString()}`;
-    const download = async (signal?: AbortSignal) => (await axios.get<Blob>(viewUrl, { headers, responseType: "blob", signal })).data;
+    const download = (signal?: AbortSignal) => downloadOutput(viewUrl, headers, signal);
     return { playbackUrl: config.apiKey ? undefined : localMediaPlaybackUrl(viewUrl), download };
+}
+
+// A healthy large file can take many minutes. Bound inactivity, not generation or total transfer time.
+async function downloadOutput(url: string, headers: Record<string, string>, signal?: AbortSignal): Promise<Blob> {
+    signal?.throwIfAborted();
+    const request = new AbortController();
+    const stop = () => request.abort(signal?.reason);
+    signal?.addEventListener("abort", stop, { once: true });
+    let timer: ReturnType<typeof setTimeout>;
+    let last = -1;
+    let finished = false;
+    const progress = ({ loaded }: { loaded: number }) => {
+        if (finished || loaded <= last) return;
+        last = loaded;
+        clearTimeout(timer);
+        timer = setTimeout(() => request.abort(new Error("成片下载超时，90 秒没有新数据。请检查连接后找回原结果。")), 90_000);
+    };
+    const stopped = new Promise<never>((_, reject) => {
+        request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
+    });
+    progress({ loaded: 0 });
+    try {
+        const response = await Promise.race([
+            axios.get<Blob>(url, { headers, responseType: "blob", signal: request.signal, onDownloadProgress: progress }),
+            stopped,
+        ]);
+        if (!response.data?.size) throw new Error("下载的成片为空，请检查原任务。");
+        return response.data;
+    } finally {
+        finished = true;
+        clearTimeout(timer!);
+        signal?.removeEventListener("abort", stop);
+    }
 }
 
 async function requireComfyWorkflowPreset(workflowId: string, capability: Exclude<ModelCapability, "text">): Promise<ComfyWorkflowPreset> {

@@ -155,7 +155,7 @@ test("storage journal survives primary write failure, restarts and prevents stal
         },
     };
     const boot = () =>
-        loadSource("lib/localforage-storage.ts", { localforage: { default: instance } }, { window: { localStorage: { getItem: (k) => markers.get(k) ?? null, setItem: (k, v) => markers.set(k, v), removeItem: (k) => markers.delete(k) } } })
+        loadSource("lib/localforage-storage.ts", { localforage: { default: instance }, "@/services/canvas-project-storage": {} }, { window: { localStorage: { getItem: (k) => markers.get(k) ?? null, setItem: (k, v) => markers.set(k, v), removeItem: (k) => markers.delete(k) } } })
             .localForageStorage;
     const key = "tasks";
     const first = boot();
@@ -205,7 +205,7 @@ test("deleted, ambiguous, wrong-capability and renamed channels never reroute re
 
 test("receipt refuses changed endpoints, missing and reordered media; frozen snapshot does not contain channel credentials", () => {
     const { configModule, config } = configFixture();
-    const m = loadSource("lib/canvas/generation-snapshot.ts", { "@/stores/use-config-store": configModule });
+    const m = loadSource("lib/canvas/generation-snapshot.ts", { ...mappingStubs, "@/stores/use-config-store": configModule });
     const context = {
         prompt: "test",
         referenceImages: [
@@ -525,4 +525,27 @@ test("a settings write failure cannot leave an unsaved channel live", () => {
     store.setState = setter;
     settings.saveAppConfig({ ...config, model: "two::H3" });
     assert.equal(store.getState().config.model, "two::H3");
+});
+
+test("video size is either writable, explicitly fixed or refused before upload", () => {
+    const workflow = dualPassGraph(true);
+    const mapping = mapper.guessMapping(workflow, "video");
+    const run = (patch, ratio = "9:16") => mappingStubs["@/lib/canvas/comfy-execution-plan"].compileWorkflowPlan(
+        { workflow, capability: "video", mapping: { ...mapping, ...patch } },
+        { image: 1, video: 0, audio: 0 }, "clip", { seconds: 5, resolution: "0.9", ratio },
+    ).materialize(["first"]);
+    assert.throws(() => run({ ratio: undefined }), /比例/);
+    assert.throws(() => run({ resolution: undefined }), /分辨率/);
+    assert.throws(() => run({ ratio: undefined, resolution: undefined }), /比例/);
+    assert.throws(() => run({}, "0:9"), /比例/);
+    const fixed = run({ resolution: undefined, fixedResolution: true });
+    assert.equal(fixed[29].inputs.megapixels, 0.2);
+    assert.match(fixed[29].inputs.aspect_ratio, /^9:16/);
+    assert.equal(run({ ratio: undefined, fixedRatio: true })[29].inputs.megapixels, 0.9);
+    assert.equal(run({ resolution: undefined }, "768x512")[7].inputs.width, 768);
+    assert.throws(() => run({ resolution: undefined, fixedResolution: true }, "768x512"), /固定/);
+    assert.throws(() => run({ ratio: undefined, fixedRatio: true }, "768x512"), /固定/);
+    const both = run({ ratio: undefined, resolution: undefined, fixedRatio: true, fixedResolution: true }, "768x512");
+    assert.deepEqual(both[29].inputs, workflow[29].inputs);
+    assert.deepEqual(both[7].inputs.width, workflow[7].inputs.width);
 });

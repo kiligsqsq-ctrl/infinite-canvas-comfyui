@@ -1,13 +1,14 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { Switch } from "antd";
 import { useTranslation } from "react-i18next";
 
 import { ImageSettingsTheme } from "@/components/image-settings-panel";
 import i18n from "@/i18n";
-import { analyzeWorkflowUpscale, type WorkflowUpscale } from "@/lib/canvas/comfy-workflow-upscale";
+import { analyzeWorkflowUpscale } from "@/lib/canvas/comfy-workflow-upscale";
+import { videoSizePolicy } from "@/lib/canvas/comfy-workflow-bindings";
 import { type CanvasTheme } from "@/lib/canvas-theme";
 import { boolConfig, isSeedanceVideoConfig } from "@/lib/seedance-video";
-import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
+import type { ComfyWorkflowPreset } from "@/types/comfy-workflow";
 import { modelOptionName, resolveModelRequestConfig, resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
 import { WorkflowVideoPresets } from "@/components/workflow-video-presets";
 import { videoPresetSize } from "@/lib/canvas/video-preset-size";
@@ -22,6 +23,7 @@ export const videoSizeOptions = ratioOptions.map((value) => ({ value, label: val
 export const videoSecondOptions = secondOptions.map(String);
 
 type VideoSettingsPanelProps = {
+    preset: ComfyWorkflowPreset | null;
     config: AiConfig;
     onConfigChange: (key: "vquality" | "size" | "videoSeconds" | "videoGenerateAudio" | "videoWatermark", value: string) => void;
     theme: CanvasTheme;
@@ -29,7 +31,7 @@ type VideoSettingsPanelProps = {
     className?: string;
 };
 
-export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = true, className = "w-[320px] space-y-4 rounded-2xl px-1 py-0.5" }: VideoSettingsPanelProps) {
+export function VideoSettingsPanel({ config, preset, onConfigChange, theme, showTitle = true, className = "w-[320px] space-y-4 rounded-2xl px-1 py-0.5" }: VideoSettingsPanelProps) {
     const { t } = useTranslation();
     const miniMaxH3 = isMiniMaxH3VideoConfig(config) || isComfyUiWorkflowVideoConfig(config);
     const seedance = !isComfyUiWorkflowVideoConfig(config) && isSeedanceVideoConfig(config);
@@ -44,22 +46,10 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
     // A selected megapixel preset always shows its own dimensions, even if the node still holds an old custom size.
     const dimensions = presetResolution ? dimensionsForMegapixels(size, Number(megapixels), previewMegapixels) : readSizeDimensions(size, previewMegapixels);
     // Second-pass upscale: read the current ComfyUI workflow and preview the final output resolution.
-    const [upscale, setUpscale] = useState<WorkflowUpscale | null>(null);
+    const policy = preset && videoSizePolicy(preset.mapping, config.size);
+    const upscale = useMemo(() => preset && analyzeWorkflowUpscale(preset.workflow, preset.mapping.outputNodeId), [preset]);
     const activeModel = config.model || config.videoModel || "";
     const workflowId = resolveModelWorkflowId(config, activeModel);
-    useEffect(() => {
-        setUpscale(null);
-        if (!workflowId) {
-            return;
-        }
-        let active = true;
-        void getComfyWorkflowPreset(workflowId).then((preset) => {
-            if (active) setUpscale(preset ? analyzeWorkflowUpscale(preset.workflow, preset.mapping.outputNodeId) : null);
-        }).catch(() => {});
-        return () => {
-            active = false;
-        };
-    }, [workflowId]);
     const upscaledDimensions = upscale?.scaleBy
         ? { width: Math.max(16, Math.round((dimensions.width * upscale.scaleBy) / 16) * 16), height: Math.max(16, Math.round((dimensions.height * upscale.scaleBy) / 16) * 16) }
         : upscale?.targetMegapixels
@@ -74,16 +64,16 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
     const watermark = boolConfig(config.videoWatermark, false);
     // Keep the stored ratio in sync: a megapixel preset cannot keep a free "WxH" size.
     useEffect(() => {
-        if (!presetResolution) return;
+        if (!presetResolution || policy?.ratio || policy?.resolution) return;
         if (/^\d+x\d+$/i.test(config.size || "")) onConfigChange("size", ratioValue(normalizeVideoSizeValue(config.size)));
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [config.size, presetResolution]);
+    }, [config.size, presetResolution, policy?.ratio, policy?.resolution]);
     const [resolutionDraft, setResolutionDraft] = useState("");
     useEffect(() => {
         setResolutionDraft(`${dimensions.width}x${dimensions.height}`);
     }, [dimensions.width, dimensions.height]);
     const commitResolutionDraft = () => {
-        if (!customResolution) return;
+        if (!customResolution || policy?.ratio || policy?.resolution) return;
         const match = resolutionDraft.match(/^\s*(\d+)\s*[x×*]\s*(\d+)\s*$/i);
         if (!match) {
             setResolutionDraft(`${dimensions.width}x${dimensions.height}`);
@@ -99,7 +89,13 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
         <ImageSettingsTheme theme={theme}>
             <div className={className} style={{ color: theme.node.text }} onMouseDown={(event) => event.stopPropagation()}>
                 {showTitle ? <div className="text-lg font-semibold">{t("settingsPanels.video.title")}</div> : null}
-                {miniMaxH3 ? (
+                {(policy?.ratio || policy?.resolution) && (
+                    <div className="text-xs" role="status">
+                        比例：{policy.ratio ?? "画布控制"} · 分辨率：{policy.resolution ?? "画布控制"}
+                        {(policy.ratio === "未映射" || policy.resolution === "未映射") && <div>请在工作流高级映射中补齐尺寸或确认固定值。</div>}
+                    </div>
+                )}
+                {miniMaxH3 && !policy?.resolution ? (
                     <SettingGroup title={t("settingsPanels.video.megapixels")} color={theme.node.muted}>
                         <div className="flex items-center gap-2">
                             <select
@@ -118,15 +114,15 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
                                         {value} MP
                                     </option>
                                 ))}
-                                <option value="custom" style={{ background: "#1c1917", color: "#e7e5df" }}>
+                                <option value="custom" disabled={Boolean(policy?.ratio)} style={{ background: "#1c1917", color: "#e7e5df" }}>
                                     {t("settingsPanels.video.customResolution")}
                                 </option>
                             </select>
                             <input
                                 className="h-9 w-28 shrink-0 rounded-xl border bg-transparent px-2 text-center text-sm outline-none read-only:opacity-60"
                                 style={{ borderColor: theme.node.stroke, color: theme.node.text }}
-                                value={resolutionDraft}
-                                readOnly={!customResolution}
+                                value={policy?.ratio || policy?.resolution ? "工作流决定" : resolutionDraft}
+                                readOnly={Boolean(policy?.ratio || policy?.resolution) || !customResolution}
                                 onChange={(event) => setResolutionDraft(event.target.value)}
                                 onBlur={commitResolutionDraft}
                                 onKeyDown={(event) => {
@@ -135,7 +131,7 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
                                 onMouseDown={(event) => event.stopPropagation()}
                             />
                         </div>
-                        {upscaledDimensions || finalDimensions ? (
+                        {!policy?.ratio && !policy?.resolution && (upscaledDimensions || finalDimensions) ? (
                             <div className="mt-1 text-xs leading-5" style={{ color: theme.node.muted }}>
                                 <div>{t("canvas.videoFirstSize", dimensions)}</div>
                                 {upscaledDimensions ? <div>{t("canvas.videoSecondSize", upscaledDimensions)}{upscale?.scaleBy ? ` · ×${upscale.scaleBy}` : ""}</div> : null}
@@ -152,15 +148,16 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
                             return (
                                 <button
                                     key={value}
+                                    disabled={Boolean(policy?.ratio)}
                                     type="button"
                                     className="flex h-[72px] cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border bg-transparent px-1 text-sm transition hover:opacity-80"
-                                    style={{ borderColor: size === value ? theme.node.text : theme.node.stroke, color: theme.node.text }}
+                                    style={{ borderColor: !policy?.ratio && size === value ? theme.node.text : theme.node.stroke, color: theme.node.text }}
                                     onMouseDown={(event) => event.stopPropagation()}
-                                    onClick={() => onConfigChange("size", miniMaxH3 && customResolution ? `${optionDimensions.width}x${optionDimensions.height}` : value)}
+                                    onClick={() => onConfigChange("size", miniMaxH3 && customResolution && !policy?.resolution ? `${optionDimensions.width}x${optionDimensions.height}` : value)}
                                 >
                                     <SizePreview width={optionDimensions.width} height={optionDimensions.height} color={theme.node.text} />
                                     <span>{value}</span>
-                                    {miniMaxH3 ? <span className="text-[9px] leading-none opacity-55">{optionDimensions.width}×{optionDimensions.height}</span> : null}
+                                    {miniMaxH3 && !policy?.resolution && !policy?.ratio ? <span className="text-[9px] leading-none opacity-55">{optionDimensions.width}×{optionDimensions.height}</span> : null}
                                 </button>
                             );
                         })}

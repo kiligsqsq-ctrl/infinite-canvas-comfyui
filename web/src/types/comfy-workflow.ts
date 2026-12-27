@@ -15,6 +15,8 @@ export type ComfyWorkflowMapping = {
     prompt?: ComfyInputBinding;
     duration?: ComfyInputBinding;
     fixedDuration?: boolean;
+    fixedRatio?: boolean;
+    fixedResolution?: boolean;
     ratio?: ComfyInputBinding;
     resolution?: ComfyInputBinding;
     seed?: ComfyInputBinding;

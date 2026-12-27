@@ -2,6 +2,7 @@ import type { NodeGenerationContext } from "@/lib/canvas/canvas-node-generation"
 import type { AiConfig } from "@/stores/use-config-store";
 import { resolveModelChannel, resolveModelWorkflowId } from "@/stores/use-config-store";
 import type { ComfyWorkflowPreset } from "@/types/comfy-workflow";
+import { videoSizePolicy } from "@/lib/canvas/comfy-workflow-bindings";
 
 function destination(config: AiConfig) {
     const channel = resolveModelChannel(config, config.model);
@@ -19,6 +20,7 @@ function destination(config: AiConfig) {
 }
 
 export function generationReceipt(config: AiConfig, preset: ComfyWorkflowPreset | null | undefined, context: NodeGenerationContext) {
+    const policy = preset?.capability === "video" ? videoSizePolicy(preset.mapping, config.size) : undefined;
     const versions = (items: { id: string; storageKey?: string }[]) => items.map((item) => ({ nodeId: item.id, storageKey: item.storageKey }));
     return {
         ...destination(config),
@@ -26,8 +28,8 @@ export function generationReceipt(config: AiConfig, preset: ComfyWorkflowPreset 
         workflowName: preset?.name,
         outputNodeId: preset?.mapping.outputNodeId,
         prompt: context.prompt.trim(),
-        size: config.size,
-        resolution: config.vquality,
+        size: policy?.ratio ?? config.size,
+        resolution: policy?.resolution ?? config.vquality,
         seconds: preset?.mapping.fixedDuration && !preset.mapping.duration ? "工作流固定" : config.videoSeconds,
         images: versions(context.referenceImages),
         videos: versions(context.referenceVideos),

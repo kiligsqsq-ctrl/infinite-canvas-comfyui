@@ -1,4 +1,15 @@
-import type { ComfyInputBinding, ComfyWorkflow } from "@/types/comfy-workflow";
+import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping } from "@/types/comfy-workflow";
+
+// A pair of writable dimensions controls both fields. Otherwise each omitted
+// control needs independent consent; an absent binding is not a fixed value.
+export function videoSizePolicy(mapping: ComfyWorkflowMapping, size = "") {
+    const direct = mapping.width && mapping.height;
+    const custom = /^\d+x\d+$/i.test(size);
+    return {
+        ratio: direct || mapping.ratio ? undefined : mapping.fixedRatio ? "工作流固定" : "未映射",
+        resolution: direct || mapping.resolution || (custom && mapping.ratio && !mapping.fixedResolution) ? undefined : mapping.fixedResolution ? "工作流固定" : "未映射",
+    };
+}
 
 export function findH3ImageSizeBindings(workflow: ComfyWorkflow) {
     const entry = Object.entries(workflow).find(([, node]) =>

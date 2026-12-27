@@ -1,5 +1,6 @@
 import localforage from "localforage";
 import type { StateStorage } from "zustand/middleware";
+import { canvasTransaction } from "@/services/canvas-project-storage";
 
 localforage.config({
     name: "infinite-canvas",
@@ -63,19 +64,7 @@ export const localForageStorage: StateStorage = {
     },
     setItem: (name, value) => schedule(name, async () => {
         if (typeof window === "undefined" || blockedReads.has(name)) return;
-        try {
-            await localforage.setItem(name, value);
-        } catch {
-            await journal.setItem(name, value);
-            window.localStorage.setItem(marker(name), "1");
-            report(name, usingJournal);
-            return;
-        }
-        if (window.localStorage.getItem(marker(name)) === "1") {
-            window.localStorage.removeItem(marker(name));
-            await journal.removeItem(name).catch(() => {});
-        }
-        report(name);
+        await saveRecord(name, value);
     }),
     removeItem: name => schedule(name, async () => {
         if (typeof window === "undefined" || blockedReads.has(name)) return;
@@ -86,3 +75,72 @@ export const localForageStorage: StateStorage = {
         report(name);
     }),
 };
+
+async function saveRecord(name: string, value: string) {
+    try {
+        await localforage.setItem(name, value);
+    } catch {
+        await journal.setItem(name, value);
+        window.localStorage.setItem(marker(name), "1");
+        report(name, usingJournal);
+        return;
+    }
+    if (window.localStorage.getItem(marker(name)) === "1") {
+        window.localStorage.removeItem(marker(name));
+        await journal.removeItem(name).catch(() => {});
+    }
+    report(name);
+}
+
+// Keep the read, merge, journal hand-off and durable acknowledgement under one
+// cross-window lock. A storage error must leave the caller's delta outstanding.
+export function updateLocalRecord(name: string, merge: (raw: string | null) => string, committed: () => void) {
+    return schedule(name, async () => {
+        if (typeof window === "undefined" || blockedReads.has(name)) return;
+        const locks = window.navigator?.locks;
+        if (locks) {
+            await locks.request(name, async () => {
+                const active = window.localStorage.getItem(marker(name)) === "1";
+                const record = await (active ? journal : localforage).getItem<string>(name);
+                if (active && record == null) throw new Error("Missing journal");
+                await saveRecord(name, merge(record ?? window.localStorage.getItem(name)));
+            });
+        } else {
+            // HTTP on the LAN may lack Web Locks. Use a single IndexedDB transaction,
+            // never a racy read followed by a separate blind write.
+            await transformRecord(name, merge);
+            report(name);
+        }
+        committed();
+    });
+}
+
+async function transformRecord(name: string, change: (raw: string | null, store: IDBObjectStore) => string | undefined) {
+    await canvasTransaction(["app_state"], (tx, fail) => {
+        const store = tx.objectStore("app_state");
+        const read = store.get(name);
+        read.onsuccess = () => {
+            try {
+                if (window.localStorage.getItem(marker(name)) === "1") throw new Error("Pending journal");
+                const next = change(read.result ?? window.localStorage.getItem(name), store);
+                if (next !== undefined) store.put(next, name);
+            } catch (error) { fail(error); }
+        };
+    });
+}
+
+// Archive pages and their head must become visible in the same transaction.
+// Never compact a stale primary record while the recovery journal is active.
+export async function archiveLocalRecord(name: string, compact: (raw: string) => { value: string; pages: Map<string, string> } | undefined) {
+    await writes.get(name);
+    if (typeof window === "undefined" || blockedReads.has(name)) return;
+    const save = () => transformRecord(name, (raw, store) => {
+        const result = raw && compact(raw);
+        if (!result) return;
+        result.pages.forEach((value, key) => store.add(value, key));
+        return result.value;
+    });
+    const locks = window.navigator?.locks;
+    if (locks) await locks.request(name, save);
+    else await save();
+}

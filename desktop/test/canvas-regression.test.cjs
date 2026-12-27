@@ -671,11 +671,21 @@ test("opening a video canvas does not eagerly load eight historical files per no
 
 function taskTestStore(archive) {
     let id=0;
+    let raw = null;
     return loadSource("stores/use-generation-task-store.ts",{
         zustand:require("../../web/node_modules/zustand"),
         "zustand/middleware":require("../../web/node_modules/zustand/middleware"),
         nanoid:{nanoid:()=>String(++id)},
-        "@/lib/localforage-storage":{localForageStorage:{getItem:()=>null,setItem:()=>{}},primaryLocalForageStorage:archive},
+        "@/lib/localforage-storage":{
+            localForageStorage:{getItem:()=>raw}, primaryLocalForageStorage:archive,
+            updateLocalRecord: (_, merge, ack) => { raw = merge(raw); ack(); },
+            archiveLocalRecord: async (_, compact) => {
+                const result = compact(raw);
+                if (!result) return;
+                for (const [k,v] of result.pages) await archive.setItem(k,v);
+                raw = result.value;
+            },
+        },
     });
 }
 
@@ -813,4 +823,48 @@ test("a failed canvas write checkpoints the exact file and recovers once without
     assert.deepEqual(fresh.project.nodes.map(n => n.metadata.storageKey), ["video:new", "video:downloaded"]);
     assert.equal(fresh.store.getState().tasks[0].status, "completed");
     assert.equal(fresh.store.getState().tasks[0].localVideo, undefined);
+});
+
+test("a completed video awaiting download is recoverable after reload and protected from bulk clear", () => {
+    const { store, tasks, originalJob } = deliveryFixture();
+    const make = outputReady => ({ id: String(outputReady), projectId: "p", status: "failed", mode: "video",
+        backendId: "original", resultNodeId: "v", videoRecovery: { job: { ...originalJob, outputReady } } });
+    const records = JSON.parse(JSON.stringify([make(true), make(false), make(undefined),
+        { ...make(true), id: "interrupted", status: "canceled" }, { ...make(false), id: "stopped", status: "canceled" }]));
+    store.setState({ tasks: records });
+    assert.deepEqual(records.map(t => tasks.needsVideoRecovery(t)), [true, false, true, true, false]);
+    store.getState().clearFinished("p");
+    assert.deepEqual(store.getState().tasks.map(t => t.id), ["true", "undefined", "interrupted"]);
+});
+
+test("stopping a recovery frees the node and retries the same transfer only once", async () => {
+    const { delivery, store } = deliveryFixture();
+    const key = delivery.videoDeliveryKey("p", "v");
+    store.setState({ tasks: [{ id: "job", status: "failed", projectId: "p", resultNodeId: "v" }] });
+    const saved = [];
+    const transfer = delivery.createVideoDelivery("p", "v", video => saved.push(video.storageKey), "job");
+    let downloads = 0;
+    transfer.onVideoOutput({
+        download: async signal => {
+            if (++downloads === 1) return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+            return new Blob(["recovered"]);
+        },
+    });
+    transfer.fail();
+    const retry = delivery.useVideoDeliveries.getState()[key].retry;
+    const pending = retry();
+    await retry();
+    assert.equal(downloads, 1);
+    assert.ok(delivery.hasPendingCanvasWork("p"));
+    delivery.useVideoDownloads.getState().job.abort();
+    await pending;
+    assert.ok(!delivery.hasPendingCanvasWork("p"));
+    assert.deepEqual(delivery.useVideoDownloads.getState(), {});
+    assert.deepEqual(saved, []);
+    assert.equal(store.getState().tasks[0].status, "failed");
+    await delivery.useVideoDeliveries.getState()[key].retry();
+    assert.equal(store.getState().tasks[0].status, "completed");
+    assert.equal(downloads, 2);
+    assert.deepEqual(saved, ["video:recovered"]);
+    assert.equal(delivery.useVideoDeliveries.getState()[key], undefined);
 });

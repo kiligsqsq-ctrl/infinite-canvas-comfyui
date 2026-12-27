@@ -2,13 +2,14 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { useMemo, useState } from "react";
 import { useEffectiveConfig } from "@/stores/use-config-store";
-import { recoverRecordedVideo } from "@/stores/canvas/canvas-video-delivery";
+import { recoverRecordedVideo, useVideoDownloads } from "@/stores/canvas/canvas-video-delivery";
 import { readTaskArchive, stopRegisteredGeneration, useGenerationTaskStore, type GenerationTask, type TaskArchive } from "@/stores/use-generation-task-store";
 import { loadCanvasProject, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 
 export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
     const { t } = useTranslation();
     const tasks = useGenerationTaskStore((state) => state.tasks);
+    const downloads = useVideoDownloads();
     const archiveHead = useGenerationTaskStore(state => state.archiveHead);
     const [archive, setArchive] = useState<TaskArchive>();
     const [open, setOpen] = useState(false);
@@ -62,7 +63,7 @@ export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
                 <div className="flex gap-2">
                     {project ? <Link className="underline" to={`/canvas/${encodeURIComponent(task.projectId)}?nodeId=${encodeURIComponent(task.resultNodeId || task.runningNodeId)}`}>{project.title}</Link> : null}
                     {active && !task.localVideo ? <button className="underline" type="button" onClick={() => stopRegisteredGeneration(task.id)}>{t("canvas.taskCenter.cancel")}</button> : null}
-                    {recoverable && (!complete || task.status === "unconfirmed") && <button disabled={recovering} className="underline" type="button"
+                    {downloads[task.id] ? <button type="button" className="underline" onClick={() => downloads[task.id]?.abort()}>停止下载</button> : recoverable && (!complete || task.status === "unconfirmed") && <button disabled={recovering} className="underline" type="button"
                         onClick={() => void recover(task)}>{t(inPlace || project.summary || task.localVideo ? "canvas.videoRecover" : "canvas.recoverSeparate")}</button>}
                 </div>
             </li>})}

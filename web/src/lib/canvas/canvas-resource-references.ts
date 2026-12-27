@@ -57,7 +57,7 @@ export function buildNodeMentionReferences(node: CanvasNodeData, nodes: CanvasNo
         const video = targets.find(({ edge }) => hasStableVideoReferences(byId.get(edge.toNodeId)));
         if (video) return labelResourceNodes(getGenerationResourceNodes(video.edge.toNodeId, nodes, connections).filter((item) => item.id !== node.id), true);
     }
-    if (hasStableVideoReferences(node)) return labelResourceNodes(getGenerationResourceNodes(node.id, nodes, connections), true);
+    if (node.type === CanvasNodeType.Image || hasStableVideoReferences(node)) return labelResourceNodes(getGenerationResourceNodes(node.id, nodes, connections), true);
     return labelResourceNodes(getMentionResourceNodes(node.id, nodes, connections), true);
 }
 
@@ -104,11 +104,22 @@ export function getGenerationResourceNodes(nodeId: string, nodes: CanvasNodeData
     // Merge the config-node references with the node's direct incoming references: keeping only one path silently
     // dropped directly connected media (or duplicated it when the same asset was connected twice).
     const byId = indexNodes(nodes);
-    const stable = hasStableVideoReferences(byId.get(nodeId));
+    const target = byId.get(nodeId);
+    // Editing an existing image is a self-edit, not a second invocation of its upstream recipe.
+    // Keep textual instructions but don't label the parent image as the file being edited.
+    if (target?.type === CanvasNodeType.Image && (target.metadata?.content || target.metadata?.missingMedia)) {
+        const upstream = mergeResourceNodes(getConnectedConfigResourceNodes(nodeId, nodes, connections), getContextResourceNodes(nodeId, nodes, connections));
+        return [target, ...upstream.filter(node => node.type === CanvasNodeType.Text)];
+    }
+    const imageTarget = target?.type === CanvasNodeType.Image;
+    const stable = imageTarget || hasStableVideoReferences(target);
     if (!stable && !includeUnavailable) return mergeResourceNodes(getConnectedConfigResourceNodes(nodeId, nodes, connections), getContextResourceNodes(nodeId, nodes, connections));
     const incoming = indexEdges(connections).incoming;
     const direct = incoming.get(nodeId) ?? [];
-    const inherited = direct.flatMap(({ edge }) =>
+    // Keep image nodes' existing config siblings, but assign ordinals by connection
+    // order, never by layout or by which nodes happen to be visible.
+    const configId = imageTarget ? configTargetId(nodeId, nodes, connections) : undefined;
+    const inherited = imageTarget ? (configId ? incoming.get(configId) ?? [] : []) : direct.flatMap(({ edge }) =>
         byId.get(edge.fromNodeId)?.type === CanvasNodeType.Config ? incoming.get(edge.fromNodeId) ?? [] : []);
     const relevant = inherited.length ? [...direct, ...inherited].sort((a, b) => a.order - b.order) : direct;
     const seen = new Set<string>();
@@ -134,7 +145,8 @@ function mergeResourceNodes(...groups: CanvasNodeData[][]) {
 }
 
 export function buildReferenceConnectionLabels(targetNodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
-    const stable = hasStableVideoReferences(indexNodes(nodes).get(targetNodeId));
+    const target = indexNodes(nodes).get(targetNodeId);
+    const stable = target?.type === CanvasNodeType.Image || hasStableVideoReferences(target);
     const resources = stable ? getGenerationResourceNodes(targetNodeId, nodes, connections) : getContextResourceNodes(targetNodeId, nodes, connections);
     const labelsByNodeId = new Map(labelResourceNodes(resources, true).map((reference) => [reference.nodeId, reference.label]));
     return new Map((indexEdges(connections).incoming.get(targetNodeId) ?? []).flatMap(({ edge: connection }) => {

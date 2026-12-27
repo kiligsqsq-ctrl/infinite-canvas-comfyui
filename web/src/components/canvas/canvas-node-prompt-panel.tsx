@@ -47,6 +47,7 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
     const config = buildNodeConfig(globalConfig, node, mode);
     const hasTextContent = node.type === CanvasNodeType.Text && Boolean(node.metadata?.content?.trim());
     const hasImageContent = node.type === CanvasNodeType.Image && Boolean(node.metadata?.content);
+    const stableReferences = node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Image;
     const isEditingExistingContent = hasTextContent || hasImageContent;
     const [prompt, setPrompt] = useState(node.metadata?.composerContent ?? node.metadata?.prompt ?? "");
     const [expanded, setExpanded] = useState(false);
@@ -82,6 +83,7 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
             onPointerDown={(event) => event.stopPropagation()}
             onWheel={(event) => event.stopPropagation()}
         >
+            {hasImageContent && <div className="mb-1 text-xs opacity-70">{t("canvas.editCurrentImageSource")}</div>}
             {references.length ? (
                 <div className="mb-2 flex flex-wrap items-center gap-1.5">
                     {references.map((item) => {
@@ -109,7 +111,7 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
             ) : null}
             <CanvasPromptChipInput
                 value={prompt}
-                stableReferences={node.type === CanvasNodeType.Video}
+                stableReferences={stableReferences}
                 references={mentionReferences}
                 onChange={updatePrompt}
                 onSubmit={submit}
@@ -179,7 +181,7 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
             <Modal title={t("canvas.promptPanel.editorTitle")} open={expanded} centered width={760} footer={null} onCancel={() => setExpanded(false)} destroyOnHidden>
                 <div data-canvas-no-zoom className="pt-2" onWheelCapture={(event) => event.stopPropagation()}>
                     <CanvasPromptChipInput
-                        stableReferences={node.type === CanvasNodeType.Video}
+                        stableReferences={stableReferences}
                         value={prompt}
                         references={mentionReferences}
                         onChange={updatePrompt}

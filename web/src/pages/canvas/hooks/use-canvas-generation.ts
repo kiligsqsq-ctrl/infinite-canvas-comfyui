@@ -4,7 +4,7 @@ import { requestEdit, requestGeneration, requestImageQuestion } from "@/services
 import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
 import { isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
 import { requestVideoGeneration, storeGeneratedVideo, videoInputWarnings } from "@/services/api/video";
-import { applyDeliveredVideo, createVideoDelivery, deliverVideoNodes, generationWriters, hasPendingCanvasWork, recoverTaskVideo, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
+import { applyDeliveredVideo, createVideoDelivery, deliverVideoNodes, generationWriters, hasPendingCanvasWork, recoverRecordedVideo, recoverTaskVideo, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
 import { beginVideoNode, writesVideoInPlace } from "@/lib/canvas/video-node-result";
 import { resolveModelWorkflowId, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { assertReceiptReferences, assertReceiptTarget, generationReceipt, snapshotReferences } from "@/lib/canvas/generation-snapshot";
@@ -14,9 +14,9 @@ import { nanoid } from "nanoid";
 import { fitNodeSize, nodeSizeFromRatio } from "@/lib/canvas/canvas-node-size";
 import { App } from "antd";
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
-import { buildNodeGenerationInputs, buildNodeGenerationContext, buildNodeResponseMessages, equalGenerationReferences, hydrateNodeGenerationContext, shouldIncludeAllVideoReferences, type NodeGenerationContext } from "@/lib/canvas/canvas-node-generation";
+import { buildNodeGenerationInputs, buildNodeGenerationContext, buildNodeResponseMessages, equalGenerationReferences, hasUnboundReferenceLabel, hydrateNodeGenerationContext, shouldIncludeAllVideoReferences, type NodeGenerationContext } from "@/lib/canvas/canvas-node-generation";
 import { type CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
-import { preserveVideoJob, useGenerationTaskStore } from "@/stores/use-generation-task-store";
+import { needsVideoRecovery, preserveVideoJob, useGenerationTaskStore } from "@/stores/use-generation-task-store";
 import { activeGenerationIds, createGenerationSession, failureStatus, type CanvasGenerationTerminalStatus } from "@/stores/canvas/generation-session";
 export type { CanvasGenerationTerminalStatus } from "@/stores/canvas/generation-session";
 import { buildCanvasGenerationPreview, canvasWorkflowRevision, type CanvasGenerationPreviewData } from "@/lib/canvas/canvas-generation-preview";
@@ -134,7 +134,7 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
             if (!sourceNode) return;
             const lastTask = useGenerationTaskStore.getState().tasks.find(task => task.projectId === projectId &&
                 (task.resultNodeId === nodeId || task.originNodeId === nodeId));
-            const unresolved = lastTask?.status === "unconfirmed";
+            const unresolved = lastTask?.status === "unconfirmed" || (lastTask && needsVideoRecovery(lastTask));
             if (unresolved) {
                 const proceed = await modal.confirm({
                     title: "上一次任务的结果尚未确认",
@@ -197,6 +197,16 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                 return;
             }
 
+            if (mode === "image" && sourceNode.type === CanvasNodeType.Image && !confirmedReferences) {
+                // Old canvas prompts stored numbers without a node ID. Never guess which
+                // image an old ordinal meant when moving from layout to connection order.
+                const inputs = buildNodeGenerationInputs(nodeId, nodesRef.current, connectionsRef.current);
+                if (inputs.filter(input => input.image).length > 1 && [prompt, ...inputs.map(input => input.text)].some(
+                    value => hasUnboundReferenceLabel(value || "", true))) {
+                    await handlePreviewGeneration(nodeId, mode, prompt);
+                    return;
+                }
+            }
             if (mode === "video" && !confirmedReferences && resolveModelWorkflowId(generationConfig, generationConfig.model)) {
                 // Numeric tags are positional; preview the current sources before accepting them.
                 const inputs = buildNodeGenerationInputs(nodeId, nodesRef.current, connectionsRef.current);
@@ -284,15 +294,11 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
                     const isConfigNode = sourceNode?.type === CanvasNodeType.Config;
                     const isImageNode = sourceNode?.type === CanvasNodeType.Image;
                     const isEmptyImageNode = isImageNode && !sourceNode?.metadata?.content;
-                    const sourceReference =
-                        isImageNode && sourceNode?.metadata?.content
-                            ? [{ id: sourceNode.id, name: `${sourceNode.title || sourceNode.id}.png`, type: sourceNode.metadata.mimeType || "image/png", dataUrl: sourceNode.metadata.content, storageKey: sourceNode.metadata.storageKey }]
-                            : [];
-                    const referenceImages = sourceReference.length ? sourceReference : generationContext.referenceImages;
+                    const { referenceImages } = generationContext;
                     const generationType = referenceImages.length ? ("edit" as const) : ("generation" as const);
                     const generationMetadata = {
                         ...buildImageGenerationMetadata(generationType, generationConfig, count, referenceImages),
-                        generationReceipt: generationReceipt(generationConfig, preset, { ...generationContext, referenceImages }),
+                        generationReceipt: generationReceipt(generationConfig, preset, generationContext),
                     };
                     const parentConfig = NODE_DEFAULT_SIZE[isConfigNode ? CanvasNodeType.Config : isImageNode ? CanvasNodeType.Image : CanvasNodeType.Text];
                     const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
@@ -650,9 +656,15 @@ export function useCanvasGeneration(projectId: string, canvas: GenerationCanvas,
             if (transfer) { transfer.retry?.(); return; }
             if (node.type === CanvasNodeType.Video && hasPendingCanvasWork(projectId, new Set([node.id]))) return;
             const videoRetry = node.type === CanvasNodeType.Video ? node.metadata?.videoRetry : undefined;
-            const unresolved = useGenerationTaskStore.getState().tasks.find(task => task.projectId === projectId &&
-                task.resultNodeId === node.id && task.status === "unconfirmed" && (!videoRetry?.taskId || task.id === videoRetry.taskId));
-            if (unresolved || (node.metadata?.comfyVideoJob?.pendingClientId && node.metadata.status !== "success")) {
+            const job = node.metadata?.comfyVideoJob;
+            const prior = useGenerationTaskStore.getState().tasks.find(task => task.projectId === projectId &&
+                task.resultNodeId === node.id && (videoRetry?.taskId ? task.id === videoRetry.taskId : !job || task.backendId === job.promptId));
+            if (prior && needsVideoRecovery(prior)) {
+                try { await recoverRecordedVideo(prior, effectiveConfig); }
+                catch (error) { message.warning((error as Error).message); }
+                return;
+            }
+            if (prior?.status === "unconfirmed" || (job && node.metadata?.status !== "success" && (job.pendingClientId || job.outputReady !== false))) {
                 if (!videoRetry || !node.metadata?.comfyVideoJob) {
                     message.warning("上次提交的结果尚未确认。请先核对后端任务，不会自动重新提交。");
                     return;

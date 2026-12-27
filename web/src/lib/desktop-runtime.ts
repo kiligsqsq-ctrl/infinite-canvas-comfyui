@@ -32,7 +32,9 @@ function proxyAxiosRequest(config: InternalAxiosRequestConfig) {
     if (!config.url) return config;
     const target = absoluteUrl(axios.getUri(config));
     if (!target || !shouldProxy(target)) return config;
-    config.url = desktopProxyUrl(target);
+    // Give each cancelable download a distinct proxy address, even for the same
+    // ComfyUI file. This identifier is not sent to the backend.
+    config.url = desktopProxyUrl(target, config.responseType === "blob" && !!config.signal);
     config.baseURL = undefined;
     config.params = undefined;
     config.paramsSerializer = undefined;
@@ -52,9 +54,10 @@ function absoluteUrl(value: string) {
     }
 }
 
-function desktopProxyUrl(target: string) {
+function desktopProxyUrl(target: string, download = false) {
     const url = new URL(DESKTOP_PROXY_ORIGIN);
     url.searchParams.set("url", target);
+    if (download) url.searchParams.set("transfer", crypto.randomUUID());
     return url.href;
 }
 

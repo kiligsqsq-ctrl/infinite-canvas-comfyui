@@ -95,7 +95,10 @@ export async function readProjectDirectory(name: string, raw: string) {
     return JSON.stringify({ state: { projects: result.projects }, unavailable: result.unavailable, primaryCanvasStorage: true, version: 0 });
 }
 
-export async function commitProjectDirectory(name: string, expected: string | null, previous: CanvasProject[], projects: CanvasProject[], archive?: string) {
+const importStores = new Map<string, LocalForage>();
+const fileStore = (key: string) => key.startsWith("image:") ? "image_files" : "media_files";
+
+export async function commitProjectDirectory(name: string, expected: string | null, previous: CanvasProject[], projects: CanvasProject[], archive?: string, media?: ReadonlyMap<string, Blob>) {
     const ids = projects.map((p) => p.id);
     const remaining = new Set(ids);
     if (remaining.size !== ids.length) throw new Error("DUPLICATE_PROJECT");
@@ -109,12 +112,21 @@ export async function commitProjectDirectory(name: string, expected: string | nu
         if (project.summary && (migrating || old.get(project.id) !== project)) throw new Error("PROJECT_NOT_LOADED");
     }
     const directory = JSON.stringify({ layout: "projects-v1", revision: nanoid(), ids: [...ids, ...unavailable], catalog: projects.map(summarize) });
-    await canvasTransaction(["app_state"], (tx, fail) => {
+    const stores = media ? [...new Set(Array.from(media.keys(), fileStore))] : [];
+    // On a fresh installation the file stores may not exist yet.
+    for (const storeName of stores) {
+        const store = importStores.get(storeName) ?? localforage.createInstance({ name: "infinite-canvas", storeName });
+        importStores.set(storeName, store);
+        await store.ready();
+    }
+    await canvasTransaction(["app_state", ...stores], (tx, fail) => {
         const store = tx.objectStore("app_state");
         const check = store.get(name);
         check.onsuccess = () => {
             if ((check.result ?? null) !== expected) return tx.abort();
             try {
+                // add, not put: a key collision must roll back the entire import.
+                media?.forEach((blob, key) => tx.objectStore(fileStore(key)).add(blob, key));
                 const backup = archive ?? (migrating ? expected : null);
                 if (backup) store.add(backup, name + ":archive:" + nanoid());
                 for (const project of projects) {

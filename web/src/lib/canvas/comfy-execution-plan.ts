@@ -1,6 +1,6 @@
 import { planWorkflowReferences } from "@/lib/canvas/comfy-reference-plan";
 import { validatePictureReferences, validateSubmittedGraph, validateWorkflowMapping, workflowBranch } from "@/lib/canvas/comfy-workflow-mapping";
-import { isComfyFrameCountBinding } from "@/lib/canvas/comfy-workflow-bindings";
+import { isComfyFrameCountBinding, videoSizePolicy } from "@/lib/canvas/comfy-workflow-bindings";
 import { videoPresetSize } from "@/lib/canvas/video-preset-size";
 import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping, ComfyWorkflowPreset } from "@/types/comfy-workflow";
 
@@ -12,18 +12,29 @@ export function compileWorkflowPlan(preset: ComfyWorkflowPreset, counts: Counts,
     const { mapping, capability } = preset;
     const active = workflowBranch(preset.workflow, mapping.outputNodeId);
     validateWorkflowMapping(active, mapping, capability);
+    let requested = String(params.ratio || params.size || "");
     if (capability === "video") {
         validatePictureReferences(prompt, counts.image);
         if (params.seconds !== undefined && !mapping.duration && !mapping.fixedDuration) {
             throw new Error("没有找到时长输入，请在高级映射中指定时长，或明确使用工作流固定时长。");
         }
+        const policy = videoSizePolicy(mapping, requested);
+        // A node may still carry a custom size from its previous workflow.
+        // Never bypass an explicitly fixed selector by replacing its width/height links.
+        if (policy.ratio === "工作流固定" && policy.resolution === "工作流固定") requested = "";
+        else if (/^\d+x\d+$/i.test(requested) && (policy.ratio || policy.resolution)) {
+            throw new Error("自定义宽高不能覆盖工作流的固定或未映射尺寸，请重新选择比例或分辨率预设。");
+        }
+        if (requested && !/^[1-9]\d*[:x][1-9]\d*$/i.test(requested)) throw new Error("视频比例或自定义宽高无效，请重新选择。");
+        if (requested && policy.ratio === "未映射") throw new Error("视频比例未映射。请在高级映射中指定比例、宽高，或确认使用工作流固定比例。");
+        if (params.resolution !== undefined && policy.resolution === "未映射") throw new Error("视频分辨率未映射。请在高级映射中指定分辨率、宽高，或确认使用工作流固定分辨率。");
+        if (params.resolution !== undefined && (!Number.isFinite(Number(params.resolution)) || Number(params.resolution) <= 0)) throw new Error("视频分辨率无效，请重新选择。");
     }
     const { workflow, routes } = planWorkflowReferences(active, mapping, counts);
     setBinding(workflow, mapping.prompt, prompt);
     applyDurationBinding(workflow, mapping, params);
     const resolution = Number.parseFloat(String(params.resolution || ""));
     setBinding(workflow, mapping.resolution, Number.isFinite(resolution) ? resolution : params.resolution);
-    const requested = String(params.ratio || params.size || "");
     if (mapping.width || !applyCustomDimensions(workflow, mapping.ratio, requested)) {
         if (/^\d+x\d+$/i.test(requested) && !mapping.width && (mapping.ratio || capability === "video" || /^\d+x\d+$/i.test(String(params.requestedSize || "")))) {
             throw new Error("当前工作流无法写入自定义宽高，请映射尺寸或改用比例预设。");

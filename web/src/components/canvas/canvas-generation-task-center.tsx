@@ -4,7 +4,8 @@ import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { canvasThemes } from "@/lib/canvas-theme";
-import { useGenerationTaskStore, type GenerationTask } from "@/stores/use-generation-task-store";
+import { useVideoDownloads } from "@/stores/canvas/canvas-video-delivery";
+import { needsVideoRecovery, useGenerationTaskStore, type GenerationTask } from "@/stores/use-generation-task-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 
 export function CanvasGenerationTaskCenter({
@@ -21,6 +22,7 @@ export function CanvasGenerationTaskCenter({
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const tasks = useGenerationTaskStore((state) => state.tasks);
+    const downloads = useVideoDownloads();
     const removeTask = useGenerationTaskStore((state) => state.removeTask);
     const clearFinished = useGenerationTaskStore((state) => state.clearFinished);
     const [open, setOpen] = useState(false);
@@ -57,13 +59,13 @@ export function CanvasGenerationTaskCenter({
                                             task.localVideo ? <span>{t("canvas.saving")}</span> : <Tooltip title={t("canvas.taskCenter.cancel")}><Button type="text" danger size="small" icon={<CircleStop className="size-4" />} onClick={() => onCancel(task.id)} /></Tooltip>
                                         ) : (
                                             <>
-                                                {task.status === "unconfirmed" && (task.videoRecovery || task.localVideo) && onRetry && (
+                                                {downloads[task.id] ? <Button type="text" size="small" onClick={() => downloads[task.id]?.abort()}>停止下载</Button> : needsVideoRecovery(task) && onRetry && (
                                                     <Button type="text" size="small" onClick={() => onRetry(task.resultNodeId || task.originNodeId, task.id)}>找回成片</Button>
                                                 )}
-                                                {task.status === "failed" && onRetry ? (
+                                                {task.status === "failed" && !needsVideoRecovery(task) && onRetry ? (
                                                     <Tooltip title={t("canvas.taskCenter.retry")}><Button type="text" size="small" icon={<RefreshCw className="size-4" />} onClick={() => onRetry(task.resultNodeId || task.originNodeId, task.id)} /></Tooltip>
                                                 ) : null}
-                                                {task.status === "unconfirmed" ? (
+                                                {downloads[task.id] ? null : task.status === "unconfirmed" || needsVideoRecovery(task) ? (
                                                     <Popconfirm title="移除此任务的找回记录？" description="不会取消后端任务，也不会删除成片。移除后不能再从任务列表找回。" onConfirm={() => removeTask(task.id)}>
                                                         <Button aria-label={t("common.delete")} type="text" size="small" icon={<Trash2 className="size-4" />} />
                                                     </Popconfirm>
@@ -82,7 +84,7 @@ export function CanvasGenerationTaskCenter({
 }
 
 function isFinished(task: GenerationTask) {
-    return task.status !== "queued" && task.status !== "running" && task.status !== "unconfirmed";
+    return task.status !== "queued" && task.status !== "running" && task.status !== "unconfirmed" && !needsVideoRecovery(task);
 }
 
 function TaskIcon({ task }: { task: GenerationTask }) {

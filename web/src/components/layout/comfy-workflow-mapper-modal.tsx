@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { diagnoseWorkflow, guessMapping, guessWorkflowCapability, isMiniMaxH3Workflow } from "@/lib/canvas/comfy-workflow-mapping";
+import { videoSizePolicy } from "@/lib/canvas/comfy-workflow-bindings";
 import { checkComfyWorkflowCompatibility, type ComfyWorkflowCompatibility } from "@/services/api/comfy-workflow";
 import { getComfyWorkflowPreset, parseComfyWorkflow, prepareWorkflowPreset } from "@/services/comfy-workflow-storage";
 import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping, ComfyWorkflowPreset } from "@/types/comfy-workflow";
@@ -121,10 +122,17 @@ export function ComfyWorkflowMapperModal({
     const miniMaxH3 = Boolean(workflow && isMiniMaxH3Workflow(workflow));
     const mappedFields = [mapping.prompt && t("config.workflowMapper.prompt"), mapping.duration && t("config.workflowMapper.duration"), mapping.ratio && t("config.workflowMapper.ratio"), mapping.resolution && t("config.workflowMapper.resolution"), mapping.seed && t("config.workflowMapper.seed"), mapping.outputNodeId && t("config.workflowMapper.outputNode")].filter(Boolean) as string[];
     const videoCapability = detectedCapability === "video";
-    const mediaCapability = detectedCapability !== "audio";
     const hasDirectSize = Boolean(mapping.width && mapping.height);
-    const missingFields = [!mapping.prompt && t("config.workflowMapper.prompt"), videoCapability && !mapping.duration && t("config.workflowMapper.duration"), videoCapability && !mapping.ratio && !hasDirectSize && t("config.workflowMapper.ratio"), mediaCapability && !mapping.resolution && !hasDirectSize && t("config.workflowMapper.resolution"), !mapping.outputNodeId && t("config.workflowMapper.outputNode")].filter(Boolean) as string[];
-    const missingRequiredFields = [!mapping.prompt && t("config.workflowMapper.prompt"), !mapping.outputNodeId && t("config.workflowMapper.outputNode")].filter(Boolean) as string[];
+    const policy = videoCapability ? videoSizePolicy(mapping) : undefined;
+    const missingRequiredFields = [
+        !mapping.prompt && t("config.workflowMapper.prompt"),
+        !mapping.outputNodeId && t("config.workflowMapper.outputNode"),
+        policy?.ratio === "未映射" && t("config.workflowMapper.ratio"),
+        policy?.resolution === "未映射" && t("config.workflowMapper.resolution"),
+    ].filter(Boolean) as string[];
+    const missingFields = [...missingRequiredFields];
+    if (videoCapability && !mapping.duration && !mapping.fixedDuration) missingFields.push(t("config.workflowMapper.duration"));
+    if (detectedCapability === "image" && !mapping.resolution && !hasDirectSize) missingFields.push(t("config.workflowMapper.resolution"));
     // Extra analysis (negative prompt / sampler / model loaders) shown for reference only, not part of the mapping.
     const extraAnalysis = activeGraph
         ? Object.entries(activeGraph).flatMap(([nodeId, node]) => {
@@ -383,8 +391,10 @@ export function ComfyWorkflowMapperModal({
                                                     <BindingField label={t("config.workflowMapper.duration")} value={mapping.duration} options={bindingOptions} onChange={(duration) => setMapping((current) => ({ ...current, duration, fixedDuration: false }))} />
                                                     {videoCapability && !mapping.duration && <Checkbox checked={Boolean(mapping.fixedDuration)} onChange={event => setMapping(current => ({ ...current, fixedDuration: event.target.checked }))}>使用工作流固定时长（不应用画布秒数）</Checkbox>}
                                                     {videoCapability && <BindingField label="帧率（仅秒数转帧数时读取）" value={mapping.fps} options={bindingOptions} onChange={(fps) => setMapping(current => ({ ...current, fps }))} />}
-                                                    <BindingField label={t("config.workflowMapper.ratio")} value={mapping.ratio} options={bindingOptions} onChange={(ratio) => setMapping((current) => ({ ...current, ratio }))} />
-                                                    <BindingField label={t("config.workflowMapper.resolution")} value={mapping.resolution} options={bindingOptions} onChange={(resolution) => setMapping((current) => ({ ...current, resolution }))} />
+                                                    <BindingField label={t("config.workflowMapper.ratio")} value={mapping.ratio} options={bindingOptions} onChange={(ratio) => setMapping((current) => ({ ...current, ratio, fixedRatio: false }))} />
+                                                    {policy?.ratio && <Checkbox checked={Boolean(mapping.fixedRatio)} onChange={event => setMapping(current => ({ ...current, fixedRatio: event.target.checked }))}>使用工作流固定比例（不应用画布比例）</Checkbox>}
+                                                    <BindingField label={t("config.workflowMapper.resolution")} value={mapping.resolution} options={bindingOptions} onChange={(resolution) => setMapping((current) => ({ ...current, resolution, fixedResolution: false }))} />
+                                                    {policy?.resolution && <Checkbox checked={Boolean(mapping.fixedResolution)} onChange={event => setMapping(current => ({ ...current, fixedResolution: event.target.checked }))}>使用工作流固定分辨率（不应用画布 MP）</Checkbox>}
                                                     <BindingField label={t("config.workflowMapper.width")} value={mapping.width} options={bindingOptions} onChange={(width) => setMapping((current) => ({ ...current, width }))} />
                                                     <BindingField label={t("config.workflowMapper.height")} value={mapping.height} options={bindingOptions} onChange={(height) => setMapping((current) => ({ ...current, height }))} />
                                                     <BindingField label={t("config.workflowMapper.seed")} value={mapping.seed} options={bindingOptions} onChange={(seed) => setMapping((current) => ({ ...current, seed }))} />
