@@ -1,5 +1,6 @@
+import { checkH3ControlPorts } from "@/lib/canvas/comfy-h3-control-ports";
 import { getH3PromptEnhancedReferences, getH3PromptEnhancedSlotMapping, isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
-import { isComfyFrameCountInput, findComfyFrameRateBinding, findH3ImageSizeBindings } from "@/lib/canvas/comfy-workflow-bindings";
+import { isComfyFrameCountBinding, isComfyFrameCountInput, findComfyFrameRateBinding, findH3ImageSizeBindings } from "@/lib/canvas/comfy-workflow-bindings";
 import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping, ComfyWorkflowPreset } from "@/types/comfy-workflow";
 
 type Capability = ComfyWorkflowPreset["capability"];
@@ -34,6 +35,67 @@ export function guessWorkflowCapability(workflow: ComfyWorkflow): Capability {
 
 function linked(value: unknown) {
     return Array.isArray(value) && value.length === 2 && typeof value[1] === "number" ? String(value[0]) : undefined;
+}
+
+// Trace the actual noise producer, not an enhancer, detail mixer or final VSR sampler.
+function samplingSeeds(workflow: ComfyWorkflow) {
+    const main = new Map<string, ComfyInputBinding>();
+    const fallback = new Map<string, ComfyInputBinding>();
+    for (const [id, node] of Object.entries(workflow)) {
+        if (/enhanc|upscal|detailmixer|vsr/i.test(node.class_type || "")) continue;
+        const sampler = /sampler/i.test(node.class_type || "");
+        const latent = workflow[linked(node.inputs.latent_image) ?? ""];
+        if (sampler && /vsr|upscale/i.test(latent?.class_type || "")) continue;
+        const noiseId = sampler && linked(node.inputs.noise);
+        const nodeId = noiseId || id;
+        const inputs = workflow[nodeId]?.inputs;
+        if (!inputs) continue;
+        for (const inputName of ["noise_seed", "seed"]) {
+            const value = inputs[inputName];
+            const binding = typeof value === "number" ? { nodeId, inputName } : traceScalar(workflow, value, "number");
+            if (binding) (sampler ? main : fallback).set(JSON.stringify(binding), binding);
+        }
+    }
+    return [...(main.size ? main : fallback).values()];
+}
+
+type ScalarField = "prompt" | "duration" | "seed" | "width" | "height" | "fps" | "resolution" | "ratio";
+const scalarNames: Record<ScalarField, RegExp> = {
+    prompt: /^(prompt|text|positive|positive_prompt|string)$/i,
+    duration: /^(seconds|duration(_seconds)?|length|num_frames|frame_count|frames|video_length)$/i,
+    seed: /^(noise_)?seed$/i,
+    width: /^(target_|image_|video_)?width$/i,
+    height: /^(target_|image_|video_)?height$/i,
+    fps: /^(frame_rate|fps)$/i,
+    resolution: /^(target_)?(megapixels?|resolution)$/i,
+    ratio: /^(aspect[_\s-]*)?ratio$/i,
+};
+
+// A primitive's socket may simply be named "value". Its consumers supply the semantic type.
+// Build this index once for both the picker and the submission guard.
+export function scalarDestinations(workflow: ComfyWorkflow) {
+    const roles = new Map<string, Set<ScalarField>>();
+    const names = Object.entries(scalarNames) as [ScalarField, RegExp][];
+    for (const node of Object.values(workflow)) {
+        for (const [name, wire] of Object.entries(node.inputs)) {
+            const id = linked(wire);
+            if (!id || !/^(?:Primitive|String$|Float$|Int$|Number$|Text$|Constant)/i.test(workflow[id]?.class_type || "")) continue;
+            const role = names.find(([, pattern]) => pattern.test(name))?.[0];
+            if (role) {
+                const consumers = roles.get(id) ?? new Set<ScalarField>();
+                consumers.add(role);
+                roles.set(id, consumers);
+            }
+        }
+    }
+    return roles;
+}
+
+export function acceptsWorkflowField(field: ScalarField, name: string, value: unknown, roles?: ReadonlySet<ScalarField>) {
+    if (roles?.size && (roles.size !== 1 || !roles.has(field))) return false;
+    if (/api[_-]?key|password|secret|access[_-]?token|^(negative|negative_prompt|multiple|steps|cfg|denoise|scale_by|scale_factor|batch_size|format|filename_prefix|model_name|expression)$/i.test(name)) return false;
+    if (field === "prompt" || field === "ratio" ? typeof value !== "string" : typeof value !== "number" || !Number.isFinite(value)) return false;
+    return scalarNames[field].test(name) || !Object.values(scalarNames).some(re => re.test(name));
 }
 
 function checkGraph(workflow: ComfyWorkflow, capability: Capability, outputId: string) {
@@ -75,11 +137,12 @@ export function diagnoseWorkflow(workflow: ComfyWorkflow, mapping: ComfyWorkflow
     const active = workflowBranch(workflow, mapping.outputNodeId);
     const ignored = Object.keys(workflow).length - Object.keys(active).length;
     const errors: string[] = [];
+    let review: { reviewKey?: string; reasons: string[] } = { reasons: [] };
     if (!mapping.outputNodeId && candidates.length > 1) {
         errors.push(`发现多个输出节点：${candidates.join("、")}。请在高级映射中选择要取回的成品，画布将按该分支重新识别。`);
     } else {
         try {
-            validateWorkflowMapping(active, mapping, capability);
+            review = validateWorkflowMapping(active, mapping, capability, false);
         } catch (error) {
             errors.push(error instanceof Error ? error.message : "工作流映射无效");
         }
@@ -91,13 +154,17 @@ export function diagnoseWorkflow(workflow: ComfyWorkflow, mapping: ComfyWorkflow
         if (analysis.error) errors.push(`${analysis.error}。请检查 ComfyUI 的参考连线后重新导出。`);
         corrected = Object.keys(active).some(id => analysis.workflow[id] !== active[id]);
     }
-    return { active, candidates, ignored, errors, corrected, managed };
+    const level = errors.length ? "blocked" : review.reviewKey && review.reviewKey !== mapping.reviewKey ? "review" : "ready";
+    return { active, candidates, ignored, errors, corrected, managed, ...review, level };
 }
 
 // The mapper and the request builder must reject the same broken or conflicting bindings.
-export function validateWorkflowMapping(workflow: ComfyWorkflow, mapping: ComfyWorkflowMapping, capability?: Capability) {
+export function validateWorkflowMapping(workflow: ComfyWorkflow, mapping: ComfyWorkflowMapping, capability?: Capability, requireReview = true) {
     if (!mapping.outputNodeId || !Object.hasOwn(workflow, mapping.outputNodeId)) throw new Error("找不到工作流输出节点，请检查映射。");
     if (capability) checkGraph(workflow, capability, mapping.outputNodeId);
+    if (mapping.maxTotalReferences !== undefined && (!Number.isSafeInteger(mapping.maxTotalReferences) || mapping.maxTotalReferences < 1)) {
+        throw new Error("参考素材总数上限必须是正整数。");
+    }
     const writers = Object.entries(workflow).flatMap(([nodeId, node]) => {
         if (!/^MiniMaxH3(?:Audio|Video|Image)?Conditioning/i.test(node.class_type || "")) return [];
         const writer = typeof node.inputs.prompt === "string" ? { nodeId, inputName: "prompt" } : traceScalar(workflow, node.inputs.prompt, "prompt");
@@ -108,6 +175,7 @@ export function validateWorkflowMapping(workflow: ComfyWorkflow, mapping: ComfyW
         throw new Error("H3 各采样阶段必须共用映射的正向提示词输入，请检查提示词连线和映射。");
     }
     if (!mapping.prompt) throw new Error("找不到提示词输入，请在高级映射中指定正向提示词。");
+    const destinations = scalarDestinations(workflow);
     const used = new Set<string>();
     const check = ({ nodeId, inputName }: ComfyInputBinding) => {
         const value = workflow[nodeId]?.inputs[inputName];
@@ -122,7 +190,13 @@ export function validateWorkflowMapping(workflow: ComfyWorkflow, mapping: ComfyW
         const binding = mapping[field];
         if (!binding) continue;
         const value = check(binding);
-        if (field === "prompt" && typeof value !== "string") throw new Error("提示词必须映射到可编辑的文本字段。");
+        if (!acceptsWorkflowField(field, binding.inputName, value, destinations.get(binding.nodeId))) throw new Error(`参数 ${field} 与 ${binding.nodeId}.${binding.inputName} 的类型或用途不匹配，请重新映射。`);
+        if (field === "seed") {
+            const seeds = samplingSeeds(workflow);
+            if (seeds.length && !seeds.some(s => s.nodeId === binding.nodeId && s.inputName === binding.inputName)) {
+                throw new Error("随机种子未连接到主采样器，请重新识别种子输入。");
+            }
+        }
     }
     if (Boolean(mapping.width) !== Boolean(mapping.height)) throw new Error("宽度和高度需要成对设置。");
     if (mapping.width?.inputName === "height" || mapping.height?.inputName === "width") throw new Error("宽度和高度的映射接反了。");
@@ -136,9 +210,19 @@ export function validateWorkflowMapping(workflow: ComfyWorkflow, mapping: ComfyW
     }
     const managed = isH3PromptEnhancedWorkflow(workflow) ? getH3PromptEnhancedReferences(workflow) : undefined;
     if (managed?.error) throw new Error(managed.error);
+    const reasons = capability === "video" && writers.length ? checkH3ControlPorts(workflow, mapping) : [];
+    const missingAudio = managed?.slots.video.flatMap((slot, index) =>
+        slot.inputs.some(port => /video_audio_\d+$/.test(port.inputName)) ? [] : [index + 1]);
+    if (missingAudio?.length) reasons.push(`视频 ${missingAudio.join("、")} 未向采样节点传入自带音轨，请确认只参考画面。`);
+    if (!mapping.seed && samplingSeeds(workflow).length > 1) reasons.push("存在多个独立的采样种子。请指定主种子或确认保留工作流中的固定值。");
     for (const kind of ["image", "video", "audio"] as const) {
         const bindings = managed?.slots[kind].flatMap(slot => slot.loaders) ?? mapping[`${kind}Slots`];
         const inputs = mediaInputs(workflow, kind, true, !managed);
+        if (!managed && bindings.some(b => !inputs.some(({ loader }) => loader.nodeId === b.nodeId && loader.inputName === b.inputName))) {
+            throw new Error("参考槽位不是当前素材类型的文件加载输入，请重新指定加载节点。");
+        }
+        const unknownOrder = !managed && inputs.length > 1 && inputs.some(source => !source.targets.length);
+        if (unknownOrder) reasons.push(`${{ image: "图片", video: "视频", audio: "音频" }[kind]}顺序无法从连线唯一确定，请核对高级映射：${bindings.map((b, i) => (i + 1) + " → #" + b.nodeId + "." + b.inputName).join("、")}。`);
         for (const [index, { loader, targets }] of inputs.entries()) {
             const position = bindings.findIndex(b => b.nodeId === loader.nodeId && b.inputName === loader.inputName);
             if (position < 0) throw new Error(`节点 ${loader.nodeId} 的 ${loader.inputName} 未映射，可能沿用旧素材。请重新识别参考槽位。`);
@@ -146,9 +230,21 @@ export function validateWorkflowMapping(workflow: ComfyWorkflow, mapping: ComfyW
             if (targets.some(t => t.order !== targets[0].order) || inputs.some((s,i) => i !== index && s.targets[0]?.order === targets[0].order)) {
                 throw new Error(`节点 ${loader.nodeId} 的参考端口存在歧义，请检查首尾帧或编号连线。`);
             }
-            if (position !== index) throw new Error(`参考顺序与 ${targets[0].inputName} 不一致，请重新识别并核对参考槽位。`);
+            if (!unknownOrder && position !== index) throw new Error(`参考顺序与 ${targets[0].inputName} 不一致，请重新识别并核对参考槽位。`);
         }
     }
+    // Review applies to this wiring, field assignment and timing only. Never copy free text,
+    // file names or credentials to a review record.
+    const reviewKey = reasons.length ? JSON.stringify([mapping.outputNodeId, reasons,
+        Object.keys(scalarNames).map(key => mapping[key as ScalarField]),
+        mapping.fixedDuration, mapping.fixedRatio, mapping.fixedResolution, mapping.maxTotalReferences,
+        Object.entries(workflow).map(([id, n]) => [id, n.class_type, Object.entries(n.inputs).filter(([, value]) => linked(value)),
+            n.class_type === "ComfyMathExpression" && typeof n.inputs.expression === "string"
+                ? n.inputs.expression.match(/\b(?:round|max|min|floor|ceil|abs|[a-z])\b|[0-9+*\-/%().,]/g) : undefined,
+            typeof n.inputs.frame_rate === "number" ? n.inputs.frame_rate : undefined,
+        ])]) : undefined;
+    if (requireReview && reviewKey && mapping.reviewKey !== reviewKey) throw new Error("请先在工作流映射中确认：" + reasons.join(" "));
+    return { reviewKey, reasons };
 }
 
 // A later pass may depend on the first through a latent upscale. Validate provenance,
@@ -163,10 +259,53 @@ function validateH3Stages(workflow: ComfyWorkflow, mapping: ComfyWorkflowMapping
         seen.add(id);
         return Object.values(workflow[id].inputs).some(input => dependsOn(input, target, seen));
     }
-    for (const [nodeId, node] of Object.entries(workflow)) {
+    const entries = Object.entries(workflow);
+    const passes = entries.filter(([, n]) => /^MiniMaxH3(?:Audio|Video)?Conditioning/i.test(n.class_type || ""));
+    if (!passes.length) return;
+    const upscalers = entries.filter(([, n]) => /^MiniMaxH3LearnedLatentUpscale/i.test(n.class_type || ""));
+    const timePaths = new Set<string>();
+    const first = passes[0][1].inputs;
+    const timeSource = mapping.duration ?? traceScalar(workflow, first.length ?? first.num_frames ?? first.duration ?? first.seconds, "seconds");
+    const promptPaths = new Set<string>();
+    const dimensions = new Set<string>();
+    const checkTimePort = (wire: unknown) => {
+        if (!Array.isArray(wire)) return;
+        const source = workflow[String(wire[0])];
+        const expected = source?.class_type === "ComfyMathExpression" ? 1 :
+            /^(Primitive(Float|Int)|CM_FloatToInt)$/i.test(source?.class_type || "") ? 0 : undefined;
+        if (expected !== undefined && wire[1] !== expected) throw new Error(`H3 时长转换节点 ${wire[0]} 应使用 ${expected} 号输出端口。`);
+        if (source?.class_type === "ComfyMathExpression" || source?.class_type === "CM_FloatToInt") {
+            const arg = source.inputs["values.a"] ?? source.inputs.a;
+            if (Array.isArray(arg) && /^(Primitive(Float|Int))$/i.test(workflow[String(arg[0])]?.class_type || "") && arg[1] !== 0) {
+                throw new Error("H3 时长转换接错了秒数输出端口。");
+            }
+        }
+    };
+    for (const [nodeId, node] of entries) {
+        if (/^MiniMaxH3PromptEnhancer/i.test(node.class_type || "") && timeSource && Object.hasOwn(node.inputs, "duration_seconds")) {
+            const value = node.inputs.duration_seconds;
+            checkTimePort(value);
+            const fixed = !mapping.duration && mapping.fixedDuration && typeof value === "number" &&
+                value === workflow[timeSource.nodeId]?.inputs[timeSource.inputName];
+            if (!fixed && !same(traceScalar(workflow, value, "seconds"), timeSource)) {
+                throw new Error(`H3 扩写节点 ${nodeId} 的时长未使用采样阶段的秒数，请连接同一个秒数输入。`);
+            }
+        }
         if (!/^MiniMaxH3(?:Audio|Video)?Conditioning/i.test(node.class_type || "")) continue;
         const { inputs } = node;
+        if (Array.isArray(inputs.prompt)) {
+            promptPaths.add(JSON.stringify(inputs.prompt));
+            if (inputs.prompt[1] !== 0 && /PromptEnhancer|show.*anything/i.test(workflow[String(inputs.prompt[0])]?.class_type || "")) {
+                throw new Error(`H3 节点 ${nodeId} 的正向提示词输出端口不正确。`);
+            }
+        }
         const length = ["length", "num_frames", "duration", "seconds"].find(key => Object.hasOwn(inputs, key));
+        if (length) {
+            checkTimePort(inputs[length]);
+            timePaths.add(JSON.stringify(inputs[length]));
+        } else if (passes.some(([, p]) => Object.hasOwn(p.inputs, "length"))) {
+            throw new Error(`H3 采样节点 ${nodeId} 缺少时长。`);
+        }
         if (length && mapping.duration) {
             const source = typeof inputs[length] === "number" ? { nodeId, inputName: length } : traceScalar(workflow, inputs[length], "seconds");
             if (!same(source, mapping.duration)) throw new Error(`H3 节点 ${nodeId} 的时长未使用映射的秒数来源。请让各采样阶段共用时长控制。`);
@@ -180,6 +319,7 @@ function validateH3Stages(workflow: ComfyWorkflow, mapping: ComfyWorkflowMapping
                 const start = /^ResolutionSelector$/i.test(source.class_type || "") ? 0
                     : /^MiniMaxH3LearnedLatentUpscale/i.test(source.class_type || "") ? 1 : undefined;
                 if (start !== undefined) {
+                    if (axis === "width") dimensions.add(sourceId);
                     if (input[1] !== start + Number(axis === "height") || linked(inputs[axis === "width" ? "height" : "width"]) !== sourceId) {
                         throw new Error(`H3 节点 ${nodeId} 的宽高端口不匹配，应接节点 ${sourceId} 的 ${start}、${start + 1} 号输出。`);
                     }
@@ -197,12 +337,39 @@ function validateH3Stages(workflow: ComfyWorkflow, mapping: ComfyWorkflowMapping
             }
         }
     }
+    if (timePaths.size > 1) throw new Error("H3 各采样阶段的时长计算路径或端口不同，请共用同一个帧数输出。");
+    if (promptPaths.size > 1) throw new Error("H3 各采样阶段没有共用同一个提示词输出，请检查是否绕过了扩写。");
+    if (passes.length > 1) {
+        for (const [id] of upscalers) {
+            if (!dimensions.has(id)) throw new Error(`H3 二采尺寸绕过了放大节点 ${id}，请检查宽高来源。`);
+        }
+        for (const [, node] of entries) {
+            if (!/^MiniMaxH3TwoPassLatentReconcile/i.test(node.class_type || "")) continue;
+            const sources = Object.values(node.inputs).map(linked);
+            const up = upscalers.find(([id]) => sources.includes(id));
+            const pass = passes.find(([id]) => sources.includes(id));
+            if (up && pass && linked(pass[1].inputs.width) !== up[0]) {
+                throw new Error(`H3 采样节点 ${pass[0]} 的尺寸与实际放大节点 ${up[0]} 不一致。`);
+            }
+        }
+    }
 }
 
 export function validatePictureReferences(prompt: string, count: number) {
     for (const match of prompt.matchAll(/<Picture\s+(\d+)>/gi)) {
         const index = Number(match[1]);
         if (index < 1 || index > count) throw new Error(`提示词引用了 ${match[0]}，本次只提交 ${count} 张图片。请重新确认参考。`);
+    }
+}
+
+// Saved retries bypass the editor. Count only explicit tags, not technical text like 4K or 24fps.
+export function validateMediaReferences(prompt: string, counts: Record<Capability, number>) {
+    validatePictureReferences(prompt, counts.image);
+    for (const match of prompt.matchAll(/<(Video|Audio)\s+(\d+)>/gi)) {
+        const video = match[1].toLowerCase() === "video";
+        const limit = video ? counts.video : counts.audio;
+        const index = Number(match[2]);
+        if (index < 1 || index > limit) throw new Error(`提示词引用了 ${match[0]}，本次只提交 ${limit} 个${video ? "视频" : "独立音频"}。请重新确认参考。`);
     }
 }
 
@@ -288,19 +455,31 @@ export function mediaInputs(workflow: ComfyWorkflow, kind: Capability, strict = 
             const name = inputName.toLowerCase().split(".").pop()!;
             const numbered = name.match(new RegExp("^(?:ref(?:erence)?_?)?" + kind + "_?(\\d+)$"));
             const order = numbered ? Number(numbered[1]) : kind !== "image" ? undefined :
-                /^(?:first|start)_?(?:image|frame)$/.test(name) ? 0 : /^(?:last|end)_?(?:image|frame)$/.test(name) ? 1 : undefined;
+                /^(?:first|start)(?:_?(?:image|frame))?$/.test(name) ? 0 : /^(?:last|end)(?:_?(?:image|frame))?$/.test(name) ? 1 : undefined;
             if (order === undefined || !linked(wire)) continue;
-            let id = linked(wire);
+            let source = wire;
+            let socket = inputName;
+            let id = linked(source);
+            // A bare "start" can also be the start time of a trim or scheduler.
+            if (/^(start|end|first|last)$/.test(name) && id && /^(?:Primitive(?:Float|Int)|Int|Float|Number|Constant|CM_FloatToInt|ComfyMathExpression)/i.test(workflow[id]?.class_type || "")) continue;
             const visited = new Set<string>();
             while (id && workflow[id] && !ids.has(id) && !visited.has(id)) {
                 visited.add(id);
                 const wires = Object.entries(workflow[id].inputs).filter(([, value]) => linked(value));
                 const sources = wires.length === 1 ? wires : wires.filter(([key]) => /^(image|video|audio|input|pixels|frames|samples|source|images|value|input_1)$/i.test(key));
-                id = sources.length === 1 ? linked(sources[0][1]) : undefined;
+                source = sources.length === 1 ? sources[0][1] : undefined;
+                if (sources.length === 1) socket = sources[0][0];
+                id = linked(source);
             }
             if (!id || !ids.has(id)) {
                 if (strict && ids.size) throw new Error(`无法唯一追踪 ${nodeId}.${inputName} 的参考来源，请检查预处理连线。`);
                 continue;
+            }
+            // LoadImage output 1 is valid through an explicit mask processor, never directly as a frame.
+            const expected = workflow[id].class_type === "LoadImage" && /(^|_)mask$/i.test(socket) ? 1 : 0;
+            if (strict && Array.isArray(source) && source[1] !== expected &&
+                /^(LoadImage|VHS_LoadVideo|LoadAudio)$/i.test(workflow[id].class_type || "")) {
+                throw new Error(`节点 ${id} 的素材输出端口不正确，请检查 ${nodeId}.${inputName} 的连线。`);
             }
             const targets = ports.get(id) ?? [];
             targets.push({ nodeId, inputName, order });
@@ -330,6 +509,29 @@ export function workflowBranch(workflow: ComfyWorkflow, outputNodeId: string): C
     return Object.fromEntries(Object.entries(workflow).filter(([id]) => ids.has(id)));
 }
 
+function durationBinding(workflow: ComfyWorkflow, entries: Entry[], h3?: Entry) {
+    const sources = new Map<string, ComfyInputBinding>();
+    for (const [nodeId, node] of h3 ? [h3] : entries) {
+        if (/load|preview/i.test(node.class_type || "")) continue;
+        for (const [inputName, value] of Object.entries(node.inputs)) {
+            if (!isComfyFrameCountInput(inputName) && !/^(duration|seconds)$/i.test(inputName)) continue;
+            const binding = typeof value === "number" ? { nodeId, inputName } : traceScalar(workflow, value, "seconds");
+            if (binding) sources.set(JSON.stringify(binding), binding);
+        }
+    }
+    return sources.size === 1 ? [...sources.values()][0] : undefined;
+}
+
+export function fixedDurationLabel(preset: ComfyWorkflowPreset | null) {
+    if (!preset?.mapping.fixedDuration || preset.mapping.duration) return;
+    const entries = Object.entries(preset.workflow);
+    const h3 = entries.find(([, n]) => /^MiniMaxH3(?:Audio|Video)?Conditioning/i.test(n.class_type || ""));
+    const binding = durationBinding(preset.workflow, entries, h3);
+    const value = binding && preset.workflow[binding.nodeId]?.inputs[binding.inputName];
+    if (!binding || typeof value !== "number" || !Number.isFinite(value) || value <= 0) return "固定时长";
+    return isComfyFrameCountBinding(preset.workflow, binding) ? `固定 ${value} 帧` : `固定 ${value}s`;
+}
+
 export function guessMapping(workflow: ComfyWorkflow, capability: Capability, selectedOutput?: string): ComfyWorkflowMapping {
     const candidates = outputs(workflow, capability);
     const outputNodeId = selectedOutput || (candidates.length === 1 ? candidates[0][0] : "");
@@ -337,43 +539,39 @@ export function guessMapping(workflow: ComfyWorkflow, capability: Capability, se
     const entries = Object.entries(workflow);
     const h3 = entries.find(([, n]) => /^MiniMaxH3(?:Audio|Video|Image)?Conditioning/i.test(n.class_type || ""));
     const slots = (kind: Capability) => mediaInputs(workflow, kind).map(({ loader }) => loader);
-    function scalar(pattern: RegExp, type: "number" | "string", skipResize = false) {
-        for (const [nodeId, node] of entries) {
-            if (skipResize && /upscale|resize|enlarge|super[\s-]*resolution/i.test(node.class_type || "")) continue;
+    const passSelectors = new Set(entries.flatMap(([, n]) => {
+        if (!/^MiniMaxH3(?:Audio|Video|Image)?Conditioning/i.test(n.class_type || "")) return [];
+        const id = linked(n.inputs.width);
+        return id && linked(n.inputs.height) === id && /^ResolutionSelector$/i.test(workflow[id]?.class_type || "") ? [id] : [];
+    }));
+    const sizing = entries.filter(([id, n]) => passSelectors.size ? passSelectors.has(id)
+        : !/upscale|resize|image[_ -]?scale|enlarge|super[\s-]*resolution/i.test(n.class_type || ""));
+    function scalar(pattern: RegExp, type: "number" | "string") {
+        const sources = new Map<string, ComfyInputBinding>();
+        for (const [nodeId, node] of sizing) {
             for (const [inputName, value] of Object.entries(node.inputs)) {
                 if (!pattern.test(inputName)) continue;
-                if (typeof value === type) return { nodeId, inputName };
-                if (type === "number" && linked(value)) {
-                    const binding = traceScalar(workflow, value, "number");
-                    if (binding) return binding;
-                }
-            }
-        }
-    }
-    const sizeNode = entries.find(([, n]) => /latent|empty|video|hunyuan|sd3|sdxl/i.test(n.class_type || "") &&
-        !/upscale|resize|load/i.test(n.class_type || "") && typeof n.inputs.width === "number" && typeof n.inputs.height === "number");
-    const size = (capability === "image" && findH3ImageSizeBindings(workflow)) || (sizeNode && {
-        width: { nodeId: sizeNode[0], inputName: "width" }, height: { nodeId: sizeNode[0], inputName: "height" },
-    });
-    const h3Prompt = h3 && (typeof h3[1].inputs.prompt === "string" ? { nodeId: h3[0], inputName: "prompt" } : traceScalar(workflow, h3[1].inputs.prompt, "prompt"));
-    function durationBinding() {
-        const sources = new Map<string, ComfyInputBinding>();
-        for (const [nodeId, node] of h3 ? [h3] : entries) {
-            if (/load|preview/i.test(node.class_type || "")) continue;
-            for (const [inputName, value] of Object.entries(node.inputs)) {
-                if (!isComfyFrameCountInput(inputName) && !/^(duration|seconds)$/i.test(inputName)) continue;
-                const binding = typeof value === "number" ? { nodeId, inputName } : traceScalar(workflow, value, "seconds");
+                const binding = typeof value === type ? { nodeId, inputName }
+                    : type === "number" && linked(value) ? traceScalar(workflow, value, "number") : undefined;
                 if (binding) sources.set(JSON.stringify(binding), binding);
             }
         }
         return sources.size === 1 ? [...sources.values()][0] : undefined;
     }
+    const sizeNodes = sizing.filter(([, n]) => /latent|empty|video|hunyuan|sd3|sdxl/i.test(n.class_type || "") &&
+        !/load/i.test(n.class_type || "") && typeof n.inputs.width === "number" && typeof n.inputs.height === "number");
+    const sizeNode = sizeNodes.length === 1 ? sizeNodes[0] : undefined;
+    const size = (capability === "image" && findH3ImageSizeBindings(workflow)) || (sizeNode && {
+        width: { nodeId: sizeNode[0], inputName: "width" }, height: { nodeId: sizeNode[0], inputName: "height" },
+    });
+    const h3Prompt = h3 && (typeof h3[1].inputs.prompt === "string" ? { nodeId: h3[0], inputName: "prompt" } : traceScalar(workflow, h3[1].inputs.prompt, "prompt"));
+    const seeds = samplingSeeds(workflow);
     return {
         prompt: h3Prompt || findPrompt(workflow, entries),
-        duration: capability === "video" ? durationBinding() : undefined,
-        ratio: scalar(/^(aspect[_\s-]*ratio|ratio)$/i, "string", true),
-        resolution: scalar(/^megapixels?$/i, "number", true) || scalar(/^resolution$/i, "number", true),
-        seed: scalar(/^(noise_)?seed$/i, "number"),
+        duration: capability === "video" ? durationBinding(workflow, entries, h3) : undefined,
+        ratio: scalar(scalarNames.ratio, "string"),
+        resolution: scalar(/^(megapixels?|resolution)$/i, "number"),
+        seed: seeds.length === 1 ? seeds[0] : undefined,
         ...size,
         fps: capability === "video" ? findComfyFrameRateBinding(workflow, outputNodeId) : undefined,
         imageSlots: slots("image"),

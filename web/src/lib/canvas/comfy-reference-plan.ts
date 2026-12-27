@@ -12,6 +12,7 @@ export type WorkflowReferenceRoute = {
     targetIds: string[];
     ports?: string[];
     videoAudioIds: string[];
+    soundtrackSources?: string[];
 };
 
 // Preview and submit use the same ordered slots. Only the private copy is pruned.
@@ -39,6 +40,12 @@ export function planWorkflowReferences(source: ComfyWorkflow, mapping: ComfyWork
                 loaders: slot.loaders,
                 bridgeIds: slot.bridges,
                 targetIds: slot.inputs.filter(input => !audio(input.inputName)).map(input => input.nodeId),
+                ...(managed && kind === "video" && {
+                    soundtrackSources: [...new Set(slot.inputs.filter(input => audio(input.inputName)).map(input => {
+                        const link = workflow[input.nodeId].inputs[input.inputName] as [string, number];
+                        return "#" + link[0] + ":" + link[1];
+                    }))],
+                }),
                 videoAudioIds: slot.inputs.filter(input => audio(input.inputName)).map(input => input.nodeId),
             });
         });

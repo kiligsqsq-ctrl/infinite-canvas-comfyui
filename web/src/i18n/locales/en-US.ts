@@ -264,7 +264,7 @@ export default {
         check: { title: "Canvas check", empty: "No problems found", focus: "Focus", fix: "Fix all", fixed: "Fixed {{count}} issue(s)", level: { error: "Error", warning: "Warning", info: "Info" } },
 
         switchProject: "Switch canvas",
-        history: { title: "Generation history", empty: "No earlier versions yet", noPreview: "No preview" },
+        history: { loadVideo: "Load video preview", title: "Generation history", empty: "No earlier versions yet", noPreview: "No preview" },
         searchProjects: "Search canvases",
         sortUpdated: "Recently updated",
         sortCreated: "Recently created",
@@ -323,6 +323,9 @@ export default {
             title: "Missing media", description: "These media files are not available in this browser's local storage. Select the original files to relink them; nodes and connections will be preserved.", relink: "Relink", none: "No missing media", typeMismatch: "Select a {{kind}} file", relinked: "Media relinked", relinkFailed: "Relink failed",
         },
         generationPreview: {
+            promptTarget: "Prompt target", seedTarget: "Seed target", submittedDuration: "Duration input",
+            firstPass: "Initial size", nextPass: "Second pass", finalUpscale: "Final upscale", total: "Total references", submittedOutput: "Final output",
+            audioPort: "{{id}} output {{port}}",
             loader: "Media loaders",
             bridge: "Processing nodes",
             receiver: "Reference inputs",

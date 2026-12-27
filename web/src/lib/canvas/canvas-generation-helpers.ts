@@ -1,4 +1,4 @@
-import { defaultConfig, resolveModelForCapability, type AiConfig } from "@/stores/use-config-store";
+import { decodeChannelModel, defaultConfig, encodeChannelModel, resolveModelForCapability, type AiConfig } from "@/stores/use-config-store";
 import i18n from "@/i18n";
 import { imageToDataUrl, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { resolveMediaUrl } from "@/services/file-storage";
@@ -50,25 +50,38 @@ export async function resolveMetadataReferences(metadata: CanvasNodeMetadata) {
     return references.every(Boolean) ? (references as ReferenceImage[]) : null;
 }
 
-export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
+export async function hydrateCanvasImages(nodes: CanvasNodeData[], onMigrated?: () => void) {
+    // Cap concurrent IndexedDB reads even when many image variants share one node.
+    const waiting: Array<() => void> = [];
+    let busy = 0;
+    const resolve = async (read: (key: string, fallback: string) => Promise<string>, key: string) => {
+        if (busy === 8) await new Promise<void>(resume => waiting.push(resume));
+        else busy++;
+        try { return await read(key, ""); }
+        finally {
+            const next = waiting.shift();
+            if (next) next();
+            else busy--;
+        }
+    };
     return Promise.all(
         nodes.map(async (node) => {
             const content = node.metadata?.content;
             if ((node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) && (node.metadata?.storageKey || node.metadata?.history?.length)) {
-                const resolved = node.metadata.storageKey ? await resolveMediaUrl(node.metadata.storageKey, "") : node.metadata.content;
+                const resolved = node.metadata.storageKey ? await resolve(resolveMediaUrl, node.metadata.storageKey) : node.metadata.content;
                 // Resolve historical versions only when their preview is opened.
                 return { ...node, metadata: { ...node.metadata, content: resolved, missingMedia: !resolved } };
             }
             if (node.type !== CanvasNodeType.Image) return node;
             const images = await Promise.all((node.metadata?.images || []).map(async (image) => {
                 if (!image.storageKey) return image;
-                const resolved = await resolveImageUrl(image.storageKey, "");
+                const resolved = await resolve(resolveImageUrl, image.storageKey);
                 return { ...image, content: resolved, missingMedia: !resolved };
             }));
             const primary = images.find(image => image.id === node.metadata?.primaryImageId) || images[0];
             const key = node.metadata?.storageKey;
             if (key) {
-                const resolved = await resolveImageUrl(key, "");
+                const resolved = await resolve(resolveImageUrl, key);
                 // Legacy records may contain a different primary slot after a history restore.
                 // Keep both assets; never silently replace the stored version with another slot.
                 const selected = images.find(image => image.storageKey === key);
@@ -83,16 +96,19 @@ export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
             if (!content && primary?.content) return { ...node, metadata: selectImageVersion({ ...node.metadata, images }, primary) };
             if (!content) return node;
             if (!content.startsWith("data:image/")) return node;
-            return { ...node, metadata: { ...node.metadata, ...imageMetadata(await uploadImage(content)) } };
+            const image = await uploadImage(content);
+            onMigrated?.();
+            return { ...node, metadata: { ...node.metadata, ...imageMetadata(image) } };
         }),
     );
 }
 
-export async function hydrateAssistantImages(sessions: CanvasAssistantSession[]) {
+export async function hydrateAssistantImages(sessions: CanvasAssistantSession[], onMigrated?: () => void) {
     const hydrateItem = async <T extends { dataUrl?: string; storageKey?: string }>(item: T) => {
         if (item.storageKey) return { ...item, dataUrl: await resolveImageUrl(item.storageKey, item.dataUrl) };
         if (item.dataUrl?.startsWith("data:image/")) {
             const image = await uploadImage(item.dataUrl);
+            onMigrated?.();
             return { ...item, dataUrl: image.url, storageKey: image.storageKey };
         }
         return item;
@@ -123,12 +139,29 @@ export function getInputSummary(inputs: NodeGenerationInput[]) {
     };
 }
 
+// A legacy name may already have changed owners before workflow aliases were introduced.
+// Only use a receipt for its own selection. An explicit new picker value always wins.
+function savedModel(metadata?: CanvasNodeMetadata) {
+    const current = metadata?.model;
+    if (!current) return current;
+    const retry = metadata.videoRetry;
+    const receipt = retry?.receipt ?? metadata.generationReceipt;
+    const workflowId = (receipt?.model === current && receipt.workflowId) ||
+        (retry?.options?.model === current && retry.workflowId);
+    if (!workflowId) return current;
+    const decoded = decodeChannelModel(current);
+    if (decoded?.workflowId) return current;
+    const channelId = receipt?.model === current && receipt.channelId || decoded?.channelId;
+    return channelId ? encodeChannelModel(channelId, current, workflowId) : current;
+}
+
 export function buildGenerationConfig(config: AiConfig, node: CanvasNodeData | undefined, mode: CanvasNodeGenerationMode): AiConfig {
+    const model = savedModel(node?.metadata);
     return {
         ...config,
         // A saved media node owns its model, even if a channel was later reclassified.
         // A config node switching between modes can still pick that mode's default.
-        model: node?.type === mode && node.metadata?.model ? node.metadata.model : resolveModelForCapability(config, node?.metadata?.model, mode),
+        model: node?.type === mode && model ? model : resolveModelForCapability(config, model, mode),
         reasoningEffort: node?.metadata?.reasoningEffort || config.reasoningEffort || defaultConfig.reasoningEffort,
         quality: node?.metadata?.quality || config.quality || defaultConfig.quality,
         size: node?.metadata?.size || config.size || defaultConfig.size,

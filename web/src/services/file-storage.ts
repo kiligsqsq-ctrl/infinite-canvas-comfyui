@@ -79,10 +79,33 @@ export function collectMediaStorageKeys(value: unknown, keys = new Set<string>()
     return keys;
 }
 
-function readVideoMeta(url: string, verifySamples: boolean) {
+// Older projects may have a storage key but no duration. Probe local metadata only: a
+// preflight must not fetch a remote URL, upload a file or require decoding the entire video.
+export async function probeVideoDuration(
+    media: { storageKey?: string; url: string; blob?: Blob }, signal?: AbortSignal,
+): Promise<number | undefined> {
+    signal?.throwIfAborted();
+    const blob = media.blob ?? (media.storageKey ? await getMediaBlob(media.storageKey) : undefined);
+    signal?.throwIfAborted();
+    if (!blob && (media.storageKey || !/^(?:blob:|data:)/i.test(media.url))) return;
+    const url = blob ? URL.createObjectURL(blob) : media.url;
+    try {
+        return (await readVideoMeta(url, false, true, signal)).durationMs;
+    } catch {
+        signal?.throwIfAborted();
+        return;
+    } finally {
+        if (blob) URL.revokeObjectURL(url);
+    }
+}
+
+function readVideoMeta(url: string, verifySamples: boolean, metadataOnly = false, signal?: AbortSignal) {
     return new Promise<{ width: number; height: number; durationMs?: number }>((resolve, reject) => {
         const video = document.createElement("video");
+        const abort = () => finish(false);
         const finish = (decoded: boolean) => {
+            signal?.removeEventListener("abort", abort);
+            video.onloadedmetadata = null;
             clearTimeout(timer);
             video.onloadeddata = video.onseeked = video.onerror = null;
             const { videoWidth: width, videoHeight: height, duration } = video;
@@ -96,9 +119,11 @@ function readVideoMeta(url: string, verifySamples: boolean) {
         };
         const timer = setTimeout(() => finish(false), 15000);
         video.muted = true;
-        video.preload = "auto";
+        signal?.addEventListener("abort", abort, { once: true });
+        video.preload = metadataOnly ? "metadata" : "auto";
+        if (metadataOnly) video.onloadedmetadata = () => finish(true);
         // Sample the middle and tail as well, without delaying playback of the remote preview.
-        video.onloadeddata = () => {
+        if (!metadataOnly) video.onloadeddata = () => {
             video.onloadeddata = null;
             const { duration } = video;
             if (!verifySamples || !Number.isFinite(duration) || duration < 0.1) return finish(true);

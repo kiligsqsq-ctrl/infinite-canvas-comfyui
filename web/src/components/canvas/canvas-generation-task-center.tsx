@@ -27,7 +27,7 @@ export function CanvasGenerationTaskCenter({
     const clearFinished = useGenerationTaskStore((state) => state.clearFinished);
     const [open, setOpen] = useState(false);
     const projectTasks = useMemo(() => tasks.filter((task) => task.projectId === projectId).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [projectId, tasks]);
-    const activeCount = projectTasks.filter((task) => task.status === "queued" || task.status === "running").length;
+    const activeCount = projectTasks.filter((task) => task.status === "queued" || task.status === "running" || needsVideoRecovery(task)).length;
 
     return (
         <>
@@ -48,7 +48,9 @@ export function CanvasGenerationTaskCenter({
                                     <div className="min-w-0 flex-1">
                                         <div className="truncate text-sm font-medium">{task.title || t(`config.channelEditor.capabilities.${task.mode}`)}</div>
                                         <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-stone-500">
-                                            <Tag color={task.status === "completed" ? "success" : task.status === "failed" ? "error" : task.status === "canceled" ? "default" : "processing"} className="m-0">{t(`canvas.taskCenter.status.${task.status}`)}</Tag>
+                                            <Tag color={needsVideoRecovery(task) ? "warning" : task.status === "completed" ? "success" : task.status === "failed" ? "error" : task.status === "canceled" ? "default" : "processing"} className="m-0">
+                                                    {needsVideoRecovery(task) && task.videoRecovery?.job.awaitingOutput ? "生成完成 · 待确认成片" : needsVideoRecovery(task) && (task.localVideo || task.videoRecovery?.job.outputReady) ? "生成完成 · 待保存" : t(`canvas.taskCenter.status.${task.status}`)}
+                                                </Tag>
                                             <span>{t(`config.channelEditor.capabilities.${task.mode}`)}</span>
                                             <span>{new Date(task.updatedAt).toLocaleTimeString()}</span>
                                         </div>

@@ -12,6 +12,9 @@ export type ComfyInputBinding = {
 };
 
 export type ComfyWorkflowMapping = {
+    /** Explicit review is valid only for the same branch, wiring and slot order. */
+    reviewKey?: string;
+    maxTotalReferences?: number;
     prompt?: ComfyInputBinding;
     duration?: ComfyInputBinding;
     fixedDuration?: boolean;

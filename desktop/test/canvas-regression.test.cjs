@@ -311,7 +311,7 @@ test("Dasiwa preview routes name both passes, the merger and matching soundtrack
     };
     const mapping = mapper.guessMapping(graph, "video");
     const { routes, workflow } = plan.planWorkflowReferences(graph, mapping, { image: 0, video: 1, audio: 0 });
-    assert.deepEqual(routes, [{kind:"video",index:0,loaders:[{nodeId:"129",inputName:"video"}],bridgeIds:["137"],targetIds:["7","14","138"],videoAudioIds:["7","14"]}]);
+    assert.deepEqual(routes, [{kind:"video",index:0,loaders:[{nodeId:"129",inputName:"video"}],bridgeIds:["137"],targetIds:["7","14","138"],videoAudioIds:["7","14"],soundtrackSources:["#129:2"]}]);
     assert.ok(!workflow[126] && graph[126]);
     assert.deepEqual(workflow[7].inputs["ref_video_audios.ref_video_audio_0"], ["129", 2]);
     assert.throws(() => plan.planWorkflowReferences(graph, mapping, {image:0, video:2, audio:0}), /最多支持/);

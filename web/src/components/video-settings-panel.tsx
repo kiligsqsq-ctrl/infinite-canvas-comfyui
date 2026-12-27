@@ -6,6 +6,7 @@ import { ImageSettingsTheme } from "@/components/image-settings-panel";
 import i18n from "@/i18n";
 import { analyzeWorkflowUpscale } from "@/lib/canvas/comfy-workflow-upscale";
 import { videoSizePolicy } from "@/lib/canvas/comfy-workflow-bindings";
+import { fixedDurationLabel } from "@/lib/canvas/comfy-workflow-mapping";
 import { type CanvasTheme } from "@/lib/canvas-theme";
 import { boolConfig, isSeedanceVideoConfig } from "@/lib/seedance-video";
 import type { ComfyWorkflowPreset } from "@/types/comfy-workflow";
@@ -36,6 +37,7 @@ export function VideoSettingsPanel({ config, preset, onConfigChange, theme, show
     const miniMaxH3 = isMiniMaxH3VideoConfig(config) || isComfyUiWorkflowVideoConfig(config);
     const seedance = !isComfyUiWorkflowVideoConfig(config) && isSeedanceVideoConfig(config);
     const seconds = config.videoSeconds || "5";
+    const fixedDuration = useMemo(() => fixedDurationLabel(preset), [preset]);
     const size = normalizeVideoSizeValue(config.size);
     const megapixels = normalizeMiniMaxResolutionValue(config.vquality);
     const customResolution = megapixels === "custom";
@@ -165,17 +167,21 @@ export function VideoSettingsPanel({ config, preset, onConfigChange, theme, show
                 </SettingGroup>
 
                 <SettingGroup title={t("settingsPanels.video.seconds")} color={theme.node.muted}>
-                    <div className="grid grid-cols-4 gap-2.5">
+                    {fixedDuration ? <div className="text-sm" role="status">工作流{fixedDuration} · 画布不覆盖秒数</div> : <div className="grid grid-cols-4 gap-2.5">
                         {secondOptions.map((value) => (
                             <OptionPill key={value} selected={seconds === String(value)} theme={theme} onClick={() => onConfigChange("videoSeconds", String(value))}>
                                 {value}s
                             </OptionPill>
                         ))}
                         <NumberInput value={seconds} min={1} theme={theme} onChange={(value) => onConfigChange("videoSeconds", value)} />
-                    </div>
+                    </div>}
                 </SettingGroup>
 
-                {workflowId ? <WorkflowVideoPresets key={workflowId} workflowId={workflowId} config={config} onConfigChange={onConfigChange} /> : null}
+                {workflowId ? <WorkflowVideoPresets key={workflowId} workflowId={workflowId} config={config}
+                    onConfigChange={(key, value) => {
+                        if ((key === "videoSeconds" && fixedDuration) || (key === "size" && policy?.ratio) || (key === "vquality" && policy?.resolution)) return;
+                        onConfigChange(key, value);
+                    }} /> : null}
 
                 {seedance ? (
                     <SettingGroup title={t("settingsPanels.video.output")} color={theme.node.muted}>

@@ -1,6 +1,6 @@
 {
   "name": "infinite-canvas-comfyui-desktop",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "private": true,
   "description": "无限画布 Windows 桌面客户端",
   "author": "kiligsqsq-ctrl",
@@ -12,6 +12,7 @@
     "prepare:resources": "npm run build:icon && npm run build:web",
     "start": "npm run prepare:resources && electron .",
     "test": "node --test test/*.test.cjs",
+    "stress:canvas": "node --expose-gc scripts/stress-canvas.cjs",
     "smoke:web": "electron scripts/smoke-web.cjs",
     "pack": "npm run prepare:resources && electron-builder --dir --win --x64",
     "dist": "npm run prepare:resources && npm run dist:prepared",

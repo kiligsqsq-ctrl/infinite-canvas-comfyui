@@ -54,6 +54,18 @@ type GenerationTaskStore = {
 let taskHistoryReady = false;
 let changedDuringLoad = false;
 const taskKey = "infinite-canvas:generation_tasks";
+
+// Persist the correlation ID *before* /prompt. A crash during POST can then locate the
+// original task by client_id even if the server's acknowledgement never arrived.
+export async function checkpointSubmission(taskId: string | undefined, nodeId: string, recovery: VideoRecovery) {
+    if (!taskId || !taskHistoryReady) throw new Error("任务记录尚未就绪，请稍后再试。未提交生成。");
+    useGenerationTaskStore.getState().setTaskOutput(taskId, nodeId, recovery);
+    const raw = await localForageStorage.getItem(taskKey);
+    const record = raw && (JSON.parse(raw) as { state: History }).state.tasks.find(t => t.id === taskId);
+    if (!record || record.resultNodeId !== nodeId || record.backendId !== recovery.job.promptId) {
+        throw new Error("无法保存任务恢复记录，请检查本地存储。未提交生成。");
+    }
+}
 type History = Pick<GenerationTaskStore, "tasks" | "archiveHead">;
 let previous: History = { tasks: [] };
 const restoredFrom = new WeakMap<GenerationTask, GenerationTask>();

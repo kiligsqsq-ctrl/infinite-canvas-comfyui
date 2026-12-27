@@ -104,7 +104,14 @@ function ReferenceItem({ reference, border, fill }: { reference: CanvasGeneratio
                         {route.ports?.length ? <div>{t("canvas.generationPreview.receiver")} {route.ports.join("、")}</div> : null}
                         {route.targetIds.length ? <div>{t("canvas.generationPreview.receiver")} {ids(route.targetIds)}</div> : null}
                         {route.kind === "video" && route.targetIds.length ? (
-                            <div>{t("canvas.generationPreview.soundtrack")} {ids(route.videoAudioIds) || t("canvas.generationPreview.notConnected")}</div>
+                            <div>
+                                {t("canvas.generationPreview.soundtrack")} {route.soundtrackSources?.map(source => {
+                                    const split = source.lastIndexOf(":");
+                                    return t("canvas.generationPreview.audioPort", { id: source.slice(0, split), port: source.slice(split + 1) });
+                                }).join(" / ")}
+                                {route.soundtrackSources?.length ? " → " : ""}
+                                {ids(route.videoAudioIds) || t("canvas.generationPreview.notConnected")}
+                            </div>
                         ) : null}
                     </div>
                 ) : null}

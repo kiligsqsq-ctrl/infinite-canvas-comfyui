@@ -1,7 +1,30 @@
 import { useTranslation } from "react-i18next";
 import { useState } from "react";
 import { saveAs } from "file-saver";
-import { canvasConflictSummary, chooseConflictingCanvasSave, readCanvasRecoveryCopies, useCanvasStore, useCanvasSaveStatus } from "@/stores/canvas/use-canvas-store";
+import { App } from "antd";
+import { useNavigate } from "react-router-dom";
+import { hasPendingCanvasWork } from "@/stores/canvas/canvas-video-delivery";
+import { canvasConflictSummary, chooseConflictingCanvasSave, readCanvasRecoveryCopies, saveConflictCopies, useCanvasStore, useCanvasSaveStatus } from "@/stores/canvas/use-canvas-store";
+
+export function CanvasConflictAction() {
+    const show = useCanvasSaveStatus(s => s.conflict && s.status === "failed");
+    const { modal, message } = App.useApp();
+    const navigate = useNavigate();
+    if (!show) return null;
+    return <button type="button" className="text-xs underline" onClick={() => modal.confirm({
+        title: "另一窗口也修改了这张画布",
+        content: "保留磁盘上的最新版本，将本窗口未保存的编辑另存为冲突副本，然后回到画布列表。本窗口未完成的删除不会重做。",
+        okText: "另存并返回列表", cancelText: "暂不处理",
+        onOk: async () => {
+            if (useCanvasStore.getState().projects.some(p => hasPendingCanvasWork(p.id))) {
+                message.warning("请先等待当前任务完成，再处理保存冲突。");
+                return;
+            }
+            try { await saveConflictCopies(); navigate("/canvas", { replace: true }); }
+            catch (error) { message.error(error instanceof Error ? error.message : "另存失败，请勿关闭当前窗口。"); }
+        },
+    })}>另存冲突副本</button>;
+}
 
 export function CanvasRefreshShell() {
     const { t } = useTranslation();

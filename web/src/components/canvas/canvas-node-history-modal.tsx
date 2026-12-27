@@ -15,14 +15,22 @@ export function CanvasNodeHistoryModal({ node, onRestore, onClose }: { node: Can
     const [urls, setUrls] = useState(new Map<CanvasNodeHistoryItem, string>());
     const history = node?.metadata?.history;
     const video = node?.type === "video";
+    const [selected, setSelected] = useState<CanvasNodeHistoryItem>();
+    const current = video ? (selected && items.includes(selected) ? selected : items.at(-1)) : undefined;
+    useEffect(() => {
+        if (!video) setSelected(undefined);
+    }, [video, node?.id]);
     useEffect(() => {
         let active = true;
+        setUrls(new Map());
         const resolve = video ? resolveMediaUrl : resolveImageUrl;
-        void Promise.all((history ?? []).map(async item =>
-            [item, await resolve(item.storageKey, item.storageKey ? "" : item.content)] as const
+        // An open gallery owns one historical video at a time, not one decoder per version.
+        const requested = video ? (current ? [current] : []) : (history ?? []);
+        void Promise.all(requested.map(async item =>
+            [item, await resolve(item.storageKey, item.storageKey ? "" : item.content).catch(() => "")] as const
         )).then(entries => { if (active) setUrls(new Map(entries)); });
         return () => { active = false; };
-    }, [history, video]);
+    }, [history, video, current]);
     useEffect(() => retainMedia(() => Array.from(urls.values())), [urls]);
     const { id = "" } = useParams();
     const transfer = useVideoDeliveries((state) => node && state[videoDeliveryKey(id, node.id)]);
@@ -32,9 +40,16 @@ export function CanvasNodeHistoryModal({ node, onRestore, onClose }: { node: Can
                 <div className="grid grid-cols-3 gap-3 pt-1">
                     {items.slice().reverse().map((item, index) => node?.type === "video" ? (
                         <div key={item.storageKey || index} className="overflow-hidden rounded-lg border">
-                            {urls.get(item) ? <video src={urls.get(item)} controls playsInline preload="metadata" className="aspect-video w-full object-contain" /> : <span>{t("canvas.history.noPreview")}</span>}
+                                {item !== current ? (
+                                    <button type="button" className="flex aspect-video w-full items-center justify-center bg-black/5 text-sm hover:underline dark:bg-white/5"
+                                        onClick={() => setSelected(item)}>{t("canvas.history.loadVideo")}</button>
+                                ) : urls.get(item) ? (
+                                    <video src={urls.get(item)} controls playsInline preload="metadata" className="aspect-video w-full object-contain" />
+                                ) : (
+                                    <div className="flex aspect-video items-center justify-center text-sm" role="status">{t(urls.has(item) ? "canvas.history.noPreview" : "canvas.editors.loading")}</div>
+                                )}
                             <p className="px-2 pt-2 text-xs">{new Date(item.createdAt).toLocaleString()}</p>
-                            <button className="p-2 text-sm underline disabled:opacity-50" type="button" disabled={!urls.get(item) || node.metadata?.status === "loading" || transfer?.status === "saving"}
+                            <button className="p-2 text-sm underline disabled:opacity-50" type="button" disabled={current !== item || !urls.get(item) || node.metadata?.status === "loading" || transfer?.status === "saving"}
                                 onClick={() => { onRestore(item, urls.get(item)!); onClose(); }}>{t("canvas.restoreVideo")}</button>
                         </div>
                     ) : (

@@ -10,8 +10,9 @@ import { readZip } from "@/lib/zip";
 import { CanvasDeleteProjectsDialog } from "@/components/canvas/canvas-delete-projects-dialog";
 import { CanvasProjectCard } from "@/components/canvas/canvas-project-card";
 import type { CanvasExportFile } from "@/types/canvas-export";
-import { importCanvasProjects, useCanvasStore, useCanvasSaveStatus } from "@/stores/canvas/use-canvas-store";
-import { CanvasRefreshShell } from "@/components/canvas/canvas-refresh-shell";
+import { importCanvasProjects, refreshCanvasCatalog, useCanvasStore, useCanvasSaveStatus } from "@/stores/canvas/use-canvas-store";
+import { hasPendingCanvasWork, useVideoDeliveries } from "@/stores/canvas/canvas-video-delivery";
+import { CanvasConflictAction, CanvasRefreshShell } from "@/components/canvas/canvas-refresh-shell";
 import { CanvasProjectHistory } from "@/components/canvas/canvas-project-history";
 import { CanvasStorageUsage } from "@/components/canvas/canvas-storage-usage";
 import { CanvasAllTasks } from "@/components/canvas/canvas-all-tasks";
@@ -33,13 +34,37 @@ export default function CanvasPage() {
     const projects = useCanvasStore((state) => state.projects);
     const createProject = useCanvasStore((state) => state.createProject);
     const importProject = useCanvasStore((state) => state.importProject);
-    const selectedIds = useCanvasUiStore((state) => state.selectedProjectIds);
+    const selection = useCanvasUiStore((state) => state.selectedProjectIds);
+    const selectedIds = useMemo(() => {
+        const available = new Set(projects.map(project => project.id));
+        return selection.filter(id => available.has(id));
+    }, [projects, selection]);
     const setDeleteIds = useCanvasUiStore((state) => state.setDeleteProjectIds);
     const [keyword, setKeyword] = useState("");
     const [importing, setImporting] = useState(false);
     const [sortMode, setSortMode] = useState<ProjectSortMode>("updated");
 
     const mode = searchParams.get("mode");
+    const saveStatus = useCanvasSaveStatus(state => state.status);
+    useEffect(() => {
+        if (!hydrated || mode || saveStatus !== "saved" || importing) return;
+        let active = true;
+        const refresh = () => void refreshCanvasCatalog(() => {
+            const ui = useCanvasUiStore.getState();
+            return active && !ui.editingProjectId && !ui.deleteProjectIds.length &&
+                !Object.keys(useVideoDeliveries.getState()).length &&
+                !useCanvasStore.getState().projects.some(project => hasPendingCanvasWork(project.id));
+        }).catch(() => {
+            if (active) message.warning("暂时无法刷新其他窗口的画布，已保留当前列表。请稍后切回此窗口重试。");
+        });
+        refresh();
+        window.addEventListener("focus", refresh);
+        return () => {
+            active = false;
+            window.removeEventListener("focus", refresh);
+        };
+    }, [hydrated, mode, saveStatus, importing, message]);
+
     const enterProject = (id: string) => {
         navigate(`/canvas/${id}`);
     };
@@ -143,6 +168,7 @@ export default function CanvasPage() {
                         </Button>
                     </div>
                 </header>
+                <CanvasConflictAction />
                 {unavailable.length > 0 && <div role="alert" className="rounded-lg border p-3 text-sm">
                     有 {unavailable.length} 张画布暂时无法读取。原记录已保留，其他画布可正常使用。请先在历史版本中恢复副本。
                     <details className="mt-1"><summary>查看画布编号</summary>{unavailable.join("、")}</details>

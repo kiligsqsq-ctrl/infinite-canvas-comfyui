@@ -137,7 +137,7 @@ function sharedWindows() {
         if (full) throw Error("full");
         changes.forEach((value, key) => disk.set(key, value));
     };
-    async function open() {
+    async function open(includeModule = false) {
         const db = loadSource("lib/localforage-storage.ts", {
             localforage: { default: storage }, "@/services/canvas-project-storage": { canvasTransaction },
         }, { window });
@@ -147,7 +147,7 @@ function sharedWindows() {
             nanoid: { nanoid: () => "task-" + ++sequence }, "@/lib/localforage-storage": db,
         });
         await tick();
-        return mod.useGenerationTaskStore;
+        return includeModule ? mod : mod.useGenerationTaskStore;
     }
     return { open, disk, markers, setFull: value => { full = value; } };
 }
@@ -287,4 +287,22 @@ test("desktop cancellation IDs isolate same-file downloads without altering the 
     assert.equal(new URL(network.localMediaPlaybackUrl(local)).searchParams.has("transfer"), false);
     const cloud = "https://example.com/v1/results";
     assert.equal(download(cloud).href, cloud);
+});
+
+test("pre-submit checkpoint survives process restart, even if primary storage falls back to the journal", async () => {
+    for (const full of [false, true]) {
+        const db = sharedWindows();
+        const actions = await db.open(true);
+        const state = actions.useGenerationTaskStore.getState();
+        const id = state.beginTask({ projectId: "p", originNodeId: "v", runningNodeId: "v", mode: "video", title: "clip" });
+        db.setFull(full);
+        const recovery = { job: { promptId: "client:id", pendingClientId: "id", servicePath: "/", origin: "http://localhost", outputNodeId: "21", outputReady: false }, model: "m", workflowId: "w" };
+        await actions.checkpointSubmission(id, "v", recovery);
+        const restart = await db.open(true);
+        const saved = restart.useGenerationTaskStore.getState().tasks.find(t => t.id === id);
+        assert.equal(saved.status, "unconfirmed");
+        assert.deepEqual(saved.videoRecovery, recovery);
+        assert.equal(restart.needsVideoRecovery(saved), true);
+        await assert.rejects(actions.checkpointSubmission("no-task", "v", recovery), /未提交/);
+    }
 });

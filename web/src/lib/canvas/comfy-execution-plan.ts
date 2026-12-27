@@ -1,5 +1,6 @@
+import { createWorkflowReview, submissionDetails, type WorkflowReview } from "@/lib/canvas/comfy-submission-review";
 import { planWorkflowReferences } from "@/lib/canvas/comfy-reference-plan";
-import { validatePictureReferences, validateSubmittedGraph, validateWorkflowMapping, workflowBranch } from "@/lib/canvas/comfy-workflow-mapping";
+import { validateMediaReferences, validateSubmittedGraph, validateWorkflowMapping, workflowBranch } from "@/lib/canvas/comfy-workflow-mapping";
 import { isComfyFrameCountBinding, videoSizePolicy } from "@/lib/canvas/comfy-workflow-bindings";
 import { videoPresetSize } from "@/lib/canvas/video-preset-size";
 import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping, ComfyWorkflowPreset } from "@/types/comfy-workflow";
@@ -7,14 +8,26 @@ import type { ComfyInputBinding, ComfyWorkflow, ComfyWorkflowMapping, ComfyWorkf
 type Counts = { image: number; video: number; audio: number };
 
 // Compile before any network I/O. Only upload paths may be substituted afterwards.
-export function compileWorkflowPlan(preset: ComfyWorkflowPreset, counts: Counts, prompt: string, params: Record<string, unknown>, seed?: number) {
+export function compileWorkflowPlan(preset: ComfyWorkflowPreset, counts: Counts, prompt: string, params: Record<string, unknown>, seed?: number, videoDurations: (number | undefined)[] = [], review?: WorkflowReview) {
     if ([counts.image, counts.video, counts.audio].some((n) => !Number.isSafeInteger(n) || n < 0)) throw new Error("参考数量无效。");
     const { mapping, capability } = preset;
     const active = workflowBranch(preset.workflow, mapping.outputNodeId);
     validateWorkflowMapping(active, mapping, capability);
+    const total = counts.image + counts.video + counts.audio;
+    const limits = [mapping.maxTotalReferences, ...Object.values(active).map(n => n.inputs.max_total_references)]
+        .filter((limit): limit is number => typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0);
+    const maxTotal = limits.length ? Math.min(...limits) : undefined;
+    if (maxTotal && total > maxTotal) throw new Error(`参考素材总数为 ${total}，超过此工作流上限 ${maxTotal}。视频自带音轨不重复计算。`);
+    const restricted = Object.values(active).some(n => n.inputs.reference_video_policy === "official_2_to_15s");
+    const unknownDurations: number[] = [];
+    if (restricted) for (let i = 0; i < counts.video; i++) {
+        const ms = videoDurations[i];
+        if (ms === undefined || !Number.isFinite(ms) || ms <= 0) unknownDurations.push(i + 1);
+        else validateReferenceDuration(ms, i + 1);
+    }
     let requested = String(params.ratio || params.size || "");
     if (capability === "video") {
-        validatePictureReferences(prompt, counts.image);
+        validateMediaReferences(prompt, counts);
         if (params.seconds !== undefined && !mapping.duration && !mapping.fixedDuration) {
             throw new Error("没有找到时长输入，请在高级映射中指定时长，或明确使用工作流固定时长。");
         }
@@ -64,8 +77,24 @@ export function compileWorkflowPlan(preset: ComfyWorkflowPreset, counts: Counts,
         return submitted;
     }
     // Prove all slots survive graph pruning before uploading even one file.
-    materialize(routes.map((_, i) => "canvas:slot:" + i));
-    return { routes, materialize };
+    const prepared = materialize(routes.map((_, i) => "canvas:slot:" + i));
+    review?.(prepared, mapping);
+    return {
+        routes, materialize, maxTotal, restricted, unknownDurations,
+        async checkMissingDurations(probe: (index: number) => Promise<number | undefined>) {
+            for (const ordinal of unknownDurations) {
+                const ms = await probe(ordinal - 1);
+                if (!ms || !Number.isFinite(ms)) throw new Error(`无法确认第 ${ordinal} 个参考视频的时长。此工作流要求 2～15 秒，请重新导入该视频。`);
+                validateReferenceDuration(ms, ordinal);
+            }
+        },
+        review: () => createWorkflowReview(prepared, mapping),
+        get details() { return submissionDetails(prepared, mapping); },
+    };
+}
+
+function validateReferenceDuration(ms: number, ordinal: number) {
+    if (ms < 2000 || ms > 15000) throw new Error(`第 ${ordinal} 个参考视频为 ${ms / 1000} 秒，此工作流要求 2～15 秒。请先裁剪或更换参考视频。`);
 }
 
 function setBinding(workflow: ComfyWorkflow, binding: ComfyInputBinding | undefined, value: unknown) {

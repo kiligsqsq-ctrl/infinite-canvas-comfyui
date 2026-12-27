@@ -5,6 +5,20 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## v0.6.5 — workflow verification and sustained use
+
+Use a backed-up test profile. The automated fixtures use synthetic media and a mock service; the production PC still needs a real ComfyUI run and playback check.
+
+After building the web app, run `npm --prefix desktop test` (includes the 318-case reference matrix) and `npm --prefix desktop run smoke:web -- --canvas --windows` (shared, non-persistent test profile). Neither command needs a private workflow or a running model.
+
+- **Workflow identity:** Open an old canvas, rename workflow A and give B its old name. The old node must still select A, including after a settings round trip. Remove A: the node must ask for a new selection, never choose B.
+- **H3 with/without enhancement:** With visibly different images, video clips with distinguishable soundtracks and independent audio, compare the preflight with ComfyUI history. Verify both passes, the enhancer when present, no unused files, primary sampling seed, duration, first-pass MP, 1.2× latent upscale, final 2× and the selected H.264 output. Change only the node IDs and repeat.
+- **Invalid inputs:** Disconnect a video bank, change an audio source, bypass second-pass sizing or change the duration output port on a test copy. Submission must stop. Verify plain start/end frame order and a transform through a mask. Ambiguous slots and custom timing require confirmation again after relevant edits.
+- **Settings:** Switch from automatic duration to a fixed five-second workflow. Check that the fixed duration cannot be overridden by the seconds picker or a saved preset. Try mismatched parameter types, the configured combined reference limit, out-of-range tags on retry and a workflow declaring a 2–15 second video policy. A soundtrack is not a second file. Unrestricted workflows must remain unrestricted.
+- **Recovery:** Interrupt submission, restart and locate the original job. If the mapped output is missing or ambiguous, verify the completed-but-waiting state and choose the correct file. Cancel selection and retry recovery. Confirm there is only one generation in the backend. Test a stalled upload and a slow upload that still progresses.
+- **Editing and persistence:** Copy a group with @ references, restore an older version and verify it uses the copies. Alternate saves in different projects in two windows, focus the library, then edit the same project in both windows. Keep the newer disk version and save the conflicting draft as a copy.
+- **Long sessions:** Pan across large groups and crossing edges. Check offscreen video release, fullscreen, scrolling back, opening older versions on demand and undo/redo. Monitor process memory and GPU decoding on the production PC. Run `npm --prefix desktop run stress:canvas` for the separate synthetic resource check.
+
 ## v0.6.4 — references, recovery and local storage
 
 - **Image reference identity:** Connect A to a populated B. The editor, @ picker, preview and request must all use B; an empty target must use A. Connect two images, mention one, move both, copy their group and reopen the project. Removed references must block; legacy numbered prompts with multiple images require preview.

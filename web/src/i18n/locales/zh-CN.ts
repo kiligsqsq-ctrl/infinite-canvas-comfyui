@@ -264,7 +264,7 @@ export default {
         check: { title: "画布检查", empty: "没有发现问题", focus: "定位", fix: "一键修复", fixed: "已修复 {{count}} 处问题", level: { error: "错误", warning: "警告", info: "提示" } },
 
         switchProject: "切换画布",
-        history: { title: "生成历史", empty: "暂无历史版本", noPreview: "无预览" },
+        history: { loadVideo: "点击预览视频", title: "生成历史", empty: "暂无历史版本", noPreview: "无预览" },
         searchProjects: "搜索画布",
         sortUpdated: "最近更新",
         sortCreated: "最近创建",
@@ -323,6 +323,9 @@ export default {
             title: "素材丢失", description: "这些素材文件不在当前浏览器的本地存储中。请选择原文件重新关联，节点和连线都会保留。", relink: "重新关联", none: "没有缺失素材", typeMismatch: "请选择{{kind}}文件", relinked: "素材已重新关联", relinkFailed: "重新关联失败",
         },
         generationPreview: {
+            promptTarget: "提示词写入", seedTarget: "采样种子写入", submittedDuration: "写入时长",
+            firstPass: "初始尺寸", nextPass: "二采目标", finalUpscale: "最终放大", total: "参考总数", submittedOutput: "成品输出",
+            audioPort: "{{id}} 输出 {{port}}",
             loader: "素材加载节点",
             bridge: "中间处理节点",
             receiver: "参考接收节点",

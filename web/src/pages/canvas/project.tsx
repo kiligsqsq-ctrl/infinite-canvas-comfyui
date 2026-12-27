@@ -1,3 +1,4 @@
+import { useChooseVideoOutput } from "@/hooks/use-choose-video-output";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent as ReactChangeEvent, DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -5,7 +6,8 @@ import { Group, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 import { useTranslation } from "react-i18next";
 import { clearFailedVideoDelivery, hasPendingCanvasWork, recoverRecordedVideo, useVideoDeliveries, videoDeliveryKey } from "@/stores/canvas/canvas-video-delivery";
-import { restoreVideoVersion } from "@/lib/canvas/video-node-result";
+import { buildCanvasViewportIndex } from "@/lib/canvas/canvas-viewport-index";
+import { remapCopiedPromptReferences, restoreVideoVersion } from "@/lib/canvas/video-node-result";
 import { removeBatchVersion, restoreImageVersion, selectImageVersion } from "@/lib/canvas/image-node-version";
 import { defaultConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { uploadImage } from "@/services/image-storage";
@@ -77,16 +79,6 @@ type CanvasClipboard = {
 };
 
 const VIDEO_NODE_MAX_WIDTH = 420;
-function remapCopiedPromptReferences(metadata: CanvasNodeData["metadata"], idMap: Map<string, string>) {
-    if (!metadata) return undefined;
-    const remap = (text?: string) => text?.replace(/@\[node:([^\]]+)\]/g, (token, id: string) => idMap.has(id) ? `@[node:${idMap.get(id)}]` : token);
-    return {
-        ...metadata, content: remap(metadata.content), prompt: remap(metadata.prompt), composerContent: remap(metadata.composerContent),
-        groupId: metadata.groupId ? idMap.get(metadata.groupId) : undefined, videoRetry: undefined, comfyVideoJob: undefined,
-        ...(metadata.status === "loading" && { status: metadata.content ? "success" as const : "idle" as const, errorDetails: undefined }),
-        images: metadata.images?.map(image => image.status === "loading" ? { ...image, status: "idle" as const } : image),
-    };
-}
 const VIDEO_NODE_MAX_HEIGHT = 420;
 // Stable empty reference array prevents `... || []` from invalidating CanvasNode's React.memo on every render.
 const EMPTY_REFERENCES: CanvasResourceReference[] = [];
@@ -110,6 +102,7 @@ export default function CanvasPage() {
 
 function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const { message } = App.useApp();
+    const chooseVideo = useChooseVideoOutput();
     const { t } = useTranslation();
     // Subscribe to the registry version so plugin registration changes rerender the canvas.
     const nodeRegistryVersion = useNodeRegistryVersion((state) => state.version);
@@ -336,26 +329,10 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
         return { viewLeft, viewRight, viewTop, viewBottom };
     }, [size.height, size.width, viewport.k, viewport.x, viewport.y]);
-    const visibleNodes = useMemo(() => nodes.filter((node) =>
-        !(node.metadata?.groupId && collapsedGroupIds.has(node.metadata.groupId)) &&
-        node.position.x + node.width > viewBounds.viewLeft && node.position.x < viewBounds.viewRight &&
-        node.position.y + node.height > viewBounds.viewTop && node.position.y < viewBounds.viewBottom,
-    ), [collapsedGroupIds, nodes, viewBounds]);
-
     const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
-    // Cull only when the entire Bezier control hull is outside the padded view.
-    const visibleConnections = useMemo(() => connections.filter((connection) => {
-        const from = nodeById.get(connection.fromNodeId);
-        const to = nodeById.get(connection.toNodeId);
-        if (!from || !to) return false;
-        const x = from.position.x + from.width;
-        const y = from.position.y + from.height / 2;
-        const end = to.position.x;
-        const endY = to.position.y + to.height / 2;
-        const bend = Math.max(Math.abs(x - end) / 2, 50);
-        return Math.max(x + bend, end) >= viewBounds.viewLeft && Math.min(x, end - bend) <= viewBounds.viewRight &&
-            Math.max(y, endY) >= viewBounds.viewTop && Math.min(y, endY) <= viewBounds.viewBottom;
-    }), [connections, nodeById, viewBounds]);
+    const queryViewport = useMemo(() => buildCanvasViewportIndex(nodes, connections, nodeById, collapsedGroupIds, isNodeDragging || isNodeResizing),
+        [nodes, connections, nodeById, collapsedGroupIds, isNodeDragging, isNodeResizing]);
+    const { visibleNodes, visibleConnections } = useMemo(() => queryViewport(viewBounds), [queryViewport, viewBounds]);
     // The toolbar follows a single selected node selected by click, creation, marquee, or keyboard.
     // It stays hidden for multi-selection and while isNodeDragging is true.
     const singleSelectedNodeId = selectedNodeIds.size === 1 ? Array.from(selectedNodeIds)[0] : null;
@@ -530,7 +507,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             ...source,
             id,
             title: `${source.title} Copy`,
-            metadata: remapCopiedPromptReferences(source.metadata, new Map()),
+            metadata: remapCopiedPromptReferences(source.metadata, new Map([[nodeId, id]])),
             position: { x: source.position.x + 36, y: source.position.y + 36 },
         };
 
@@ -1785,7 +1762,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                         const node = nodesRef.current.find((item) => item.id === originNodeId);
                         const task = useGenerationTaskStore.getState().tasks.find((item) => item.id === taskId);
                         if (task && needsVideoRecovery(task)) {
-                            void recoverRecordedVideo(task, effectiveConfig).catch(error => message.warning(error.message));
+                            void recoverRecordedVideo(task, effectiveConfig, chooseVideo).catch(error => message.warning(error.message));
                             return;
                         }
                         if ((task?.mode === "video" || node?.type === CanvasNodeType.Video) && node?.metadata?.videoRetry?.taskId !== taskId) {

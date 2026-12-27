@@ -6,6 +6,7 @@ import { useNavigate } from "react-router-dom";
 
 import { UserStatusActions } from "@/components/layout/user-status-actions";
 import { CanvasGenerationTaskCenter } from "@/components/canvas/canvas-generation-task-center";
+import { CanvasConflictAction } from "@/components/canvas/canvas-refresh-shell";
 import { testChannelConnection } from "@/services/api/channel";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { flushCanvasSave, useCanvasSaveStatus, useCanvasStore } from "@/stores/canvas/use-canvas-store";
@@ -256,7 +257,8 @@ export function CanvasTopBar({
                 </div>
 
                 <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5">
-                    {saveState === "failed" ? (
+                <CanvasConflictAction />
+                {saveState === "failed" ? (
                         <button type="button" className="text-xs underline" onClick={() => void flushCanvasSave()}>{t("canvas.retrySave")}</button>
                     ) : (
                         <span className="hidden text-xs sm:inline" style={{ color: theme.node.muted }}>

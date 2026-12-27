@@ -17,6 +17,30 @@ export function beginVideoNode(current: CanvasNodeData, draft: CanvasNodeData): 
     };
 }
 
+export function remapCopiedPromptReferences(metadata: CanvasNodeData["metadata"], idMap: Map<string, string>) {
+    if (!metadata) return undefined;
+    const remap = (text?: string) => text?.replace(/@\[node:([^\]]+)\]/g, (token, id: string) => idMap.has(id) ? `@[node:${idMap.get(id)}]` : token);
+    const nodeId = (id: string) => idMap.get(id) ?? id;
+    const versions = <T extends { nodeId: string }>(items: T[]) => items.map(item => ({ ...item, nodeId: nodeId(item.nodeId) }));
+    const refs = <T extends { id: string }>(items: T[]) => items.map(item => ({ ...item, id: nodeId(item.id) }));
+    const receipt = (record: CanvasNodeMetadata["generationReceipt"]) => record && ({
+        ...record, images: versions(record.images), videos: versions(record.videos), audios: versions(record.audios),
+    });
+    const source = (value: CanvasNodeMetadata["videoSource"]) => value && ({
+        ...value, taskId: undefined, deliveryId: undefined, receipt: receipt(value.receipt),
+        prompt: remap(value.prompt) ?? "", editorPrompt: remap(value.editorPrompt),
+        images: refs(value.images), videos: refs(value.videos), audios: refs(value.audios),
+    });
+    return {
+        ...metadata, content: remap(metadata.content), prompt: remap(metadata.prompt), composerContent: remap(metadata.composerContent),
+        generationReceipt: receipt(metadata.generationReceipt), videoSource: source(metadata.videoSource),
+        history: metadata.history?.map(item => ({ ...item, videoSource: source(item.videoSource) })),
+        groupId: metadata.groupId ? idMap.get(metadata.groupId) : undefined, videoRetry: undefined, comfyVideoJob: undefined,
+        ...(metadata.status === "loading" && { status: metadata.content ? "success" as const : "idle" as const, errorDetails: undefined }),
+        images: metadata.images?.map(image => image.status === "loading" ? { ...image, status: "idle" as const } : image),
+    };
+}
+
 export function restoreVideoVersion(node: CanvasNodeData, item: CanvasNodeHistoryItem, content = item.content) {
     const { storageKey, mimeType, naturalWidth, naturalHeight, durationMs, bytes, videoSource } = item;
     const options = videoSource?.options;

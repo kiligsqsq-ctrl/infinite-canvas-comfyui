@@ -1,3 +1,4 @@
+import { useChooseVideoOutput } from "@/hooks/use-choose-video-output";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { useMemo, useState } from "react";
@@ -17,6 +18,7 @@ export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
     const projectMap = useMemo(() => new Map((open ? projects : []).map(project =>
         [project.id, { title: project.title, summary: project.summary, nodes: new Map(project.nodes.map(node => [node.id, node])) }])), [open, projects]);
     const config = useEffectiveConfig();
+    const chooseVideo = useChooseVideoOutput();
     const [recovering, setRecovering] = useState(false);
     const [error, setError] = useState("");
     const showOlder = async (key: string) => {
@@ -31,7 +33,7 @@ export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
         setError("");
         try {
             await loadCanvasProject(task.projectId);
-            await recoverRecordedVideo(task, config);
+            await recoverRecordedVideo(task, config, chooseVideo);
         }
         catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
         finally { setRecovering(false); }
@@ -57,7 +59,7 @@ export function CanvasAllTasks({ projects }: { projects: CanvasProject[] }) {
                 const complete = result?.metadata?.storageKey && !result.metadata.missingMedia && result.metadata.status === "success";
                 return <li key={task.id} className="flex flex-wrap justify-between gap-2 border-b py-2 text-sm">
                 <div>
-                    <p>{task.title} · {t(`canvas.taskCenter.status.${task.status}`)}</p>
+                    <p>{task.title} · {task.status !== "completed" && task.videoRecovery?.job.awaitingOutput ? "生成完成 · 待确认成片" : t(`canvas.taskCenter.status.${task.status}`)}</p>
                     {task.backendId ? <p className="text-xs opacity-65">{t("canvas.comfyTaskId", { id: task.backendId })}</p> : null}
                 </div>
                 <div className="flex gap-2">

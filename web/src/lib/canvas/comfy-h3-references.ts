@@ -74,7 +74,10 @@ export function getH3PromptEnhancedReferences(source: ComfyWorkflow) {
         for (const [nodeId, node] of Object.entries(workflow)) {
             if (!conditioningPattern.test(node.class_type || "") && !enhancerPattern.test(node.class_type || "")) continue;
             const indexes: number[] = [];
-            if (kind === "image" || conditioningPattern.test(node.class_type || "") || Object.keys(node.inputs).some((key) => referencePorts[kind].test(key))) consumers.set(nodeId, indexes);
+            // T8 enhancers consume pictures and videos. An entirely missing video bank
+            // must not evade the per-index comparison. Standalone audio is optional.
+            if (kind === "image" || (kind === "video" && /PromptEnhancerT8/i.test(node.class_type || "")) ||
+                conditioningPattern.test(node.class_type || "") || Object.keys(node.inputs).some((key) => referencePorts[kind].test(key))) consumers.set(nodeId, indexes);
             for (const [inputName, input] of Object.entries(node.inputs)) {
                 const match = inputName.match(referencePorts[kind]);
                 if (!match) continue;

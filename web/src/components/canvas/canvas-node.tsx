@@ -1,3 +1,5 @@
+import { attachVisibleVideo } from "@/lib/canvas/visible-video";
+import { useChooseVideoOutput } from "@/hooks/use-choose-video-output";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ChevronDown, ChevronRight, Copy, Download, Group, Image as ImageIcon, Lock, Music2, Puzzle, RefreshCw, Star, Trash2, Video } from "lucide-react";
@@ -657,6 +659,7 @@ function EmptyImageContent({ theme }: NodeContentRendererProps) {
 }
 
 function VideoNodeContent({ node, theme, onRetry }: NodeContentRendererProps) {
+    const chooseVideo = useChooseVideoOutput();
     const { t } = useTranslation();
     const { id = "" } = useParams<{ id: string }>();
     const config = useEffectiveConfig();
@@ -679,7 +682,7 @@ function VideoNodeContent({ node, theme, onRetry }: NodeContentRendererProps) {
         setRecovering(true);
         setRecoveryError("");
         try {
-            await recoverTaskVideo(id, node, config);
+            await recoverTaskVideo(id, node, config, chooseVideo);
         } catch (error) {
             setRecoveryError(error instanceof Error ? error.message : String(error));
         } finally {
@@ -687,6 +690,9 @@ function VideoNodeContent({ node, theme, onRetry }: NodeContentRendererProps) {
         }
     };
     const source = transfer?.playbackUrl || (playing && node.metadata?.videoSource?.deliveryId === playing.deliveryId ? playing.url : node.metadata?.content);
+    useEffect(() => {
+        if (videoRef.current && source) return attachVisibleVideo(videoRef.current, source);
+    }, [source]);
     const loading = node.metadata?.status === "loading";
     const failed = node.metadata?.status === "error" || unconfirmed;
     const [seconds, setSeconds] = useState("0");
@@ -729,7 +735,7 @@ function VideoNodeContent({ node, theme, onRetry }: NodeContentRendererProps) {
     };
     if (transfer || source) return (
         <div className="relative h-full w-full" data-canvas-no-zoom>
-            {source ? <video ref={videoRef} src={source} controls playsInline preload={transfer ? "auto" : "metadata"} className="h-full w-full rounded-[18px] bg-black object-contain"
+            {source ? <video ref={videoRef} controls playsInline preload={transfer ? "auto" : "metadata"} className="h-full w-full rounded-[18px] bg-black object-contain"
                 onLoadedData={() => setReadyUrl(source)}
                 onPlay={() => {
                     const deliveryId = node.metadata?.videoRetry?.deliveryId;
@@ -752,7 +758,7 @@ function VideoNodeContent({ node, theme, onRetry }: NodeContentRendererProps) {
                 </div>
             ) : loading || failed ? (
                 <div className="absolute left-2 top-2 max-w-[70%] rounded bg-black/75 px-2 py-1 text-xs text-white" role="status" title={node.metadata?.errorDetails} onMouseDown={(event) => event.stopPropagation()}>
-                    {unconfirmed ? "结果待确认 · 已保留上一版" : t(loading ? "canvas.videoReplacing" : "canvas.videoPrevious")}
+                    {job?.awaitingOutput ? "生成完成 · 待确认成片" : unconfirmed ? "结果待确认 · 已保留上一版" : t(loading ? "canvas.videoReplacing" : "canvas.videoPrevious")}
                     {failed && job && workflowId && model && <button type="button" className="ml-2 underline" disabled={recovering} onClick={() => void recover()}>{t("canvas.videoRecover")}</button>}
                     {recoveryError && <p role="alert">{recoveryError}</p>}
                 </div>
@@ -777,7 +783,7 @@ function VideoNodeContent({ node, theme, onRetry }: NodeContentRendererProps) {
     if (!node.metadata?.content)
         return (
             <div className="flex h-full w-full flex-col items-center justify-center gap-3" style={{ color: theme.node.placeholder }}>
-                {failed ? <ErrorContent node={node} theme={theme} onRetry={onRetry} /> : <>
+                {failed ? job?.awaitingOutput ? <span>生成完成 · 请找回原任务成片</span> : <ErrorContent node={node} theme={theme} onRetry={onRetry} /> : <>
                     <Video className="size-7 opacity-35" />
                     <span className="text-sm">{t("canvas.node.emptyVideo")}</span>
                 </>}

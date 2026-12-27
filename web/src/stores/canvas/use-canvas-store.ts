@@ -43,7 +43,7 @@ const initialViewport: ViewportTransform = { x: 0, y: 0, k: 1 };
 const CANVAS_STORE_KEY = "infinite-canvas:canvas_store";
 type CanvasRecord = StorageValue<CanvasStore> & { primaryCanvasStorage?: boolean };
 type PersistedCanvasState = Pick<CanvasStore, "projects">;
-export const useCanvasSaveStatus = create<{ status: "saved" | "saving" | "failed"; loadError: "read" | "conflict" | null; unavailable: string[] }>(() => ({ status: "saved", loadError: null, unavailable: [] }));
+export const useCanvasSaveStatus = create<{ status: "saved" | "saving" | "failed"; conflict?: boolean; loadError: "read" | "conflict" | null; unavailable: string[] }>(() => ({ status: "saved", loadError: null, unavailable: [] }));
 let readyToWrite = false;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let queuedPersistState: PersistedCanvasState | null = null;
@@ -81,6 +81,28 @@ let loadedDirectory: string | null = null;
 let conflictCopies: { primary: string; legacy: string } | undefined;
 
 const loading = new Map<string, Promise<CanvasProject>>();
+
+// Refresh only from the library, never rehydrate over a live editor. Recheck after each
+// await, because a navigation or an edit may have started while IndexedDB was reading.
+export function refreshCanvasCatalog(stillIdle: () => boolean) {
+    return queueCanvasWrite(async () => {
+        const previous = useCanvasStore.getState().projects;
+        const idle = () => readyToWrite && !pendingWrite && !loading.size && useCanvasSaveStatus.getState().status === "saved"
+            && useCanvasStore.getState().projects === previous && stillIdle();
+        if (!idle()) return;
+        const raw = await primaryLocalForageStorage.getItem(CANVAS_STORE_KEY);
+        if (!raw || loadedDirectory === raw || !idle()) return;
+        // Never replace an unconverted legacy record (including legacy localStorage fallback).
+        if (loadedDirectory ? JSON.parse(loadedDirectory).layout !== "projects-v1" : previous.length > 0) return;
+        const latest = await readProjectIndex(CANVAS_STORE_KEY, raw);
+        if (!latest || !idle()) return;
+        loadedDirectory = raw;
+        persistedProjects = latest.projects;
+        queuedPersistState = { projects: latest.projects };
+        useCanvasStore.setState(queuedPersistState);
+        useCanvasSaveStatus.setState({ unavailable: latest.unavailable });
+    });
+}
 
 export async function loadCanvasProject(id: string): Promise<CanvasProject> {
     const current = useCanvasStore.getState().openProject(id);
@@ -148,7 +170,7 @@ function warnBeforeUnsavedClose(event: BeforeUnloadEvent) {
 }
 
 function setCanvasSaveStatus(status: ReturnType<typeof useCanvasSaveStatus.getState>["status"]) {
-    useCanvasSaveStatus.setState({ status });
+    useCanvasSaveStatus.setState({ status, ...(status === "saved" && { conflict: false }) });
     if (typeof window === "undefined") return;
     if (status === "saved") window.removeEventListener("beforeunload", warnBeforeUnsavedClose);
     else window.addEventListener("beforeunload", warnBeforeUnsavedClose);
@@ -183,15 +205,40 @@ async function savePending() {
         persistedProjects = nextProjects.map(item => item.summary ? hydrated.get(item.id) ?? item : item);
         for (const check of commitListeners) check(false);
         if (!pendingWrite) setCanvasSaveStatus("saved");
-    } catch {
+    } catch (error) {
         if (!pendingWrite) {
             pendingWrite = task;
+            useCanvasSaveStatus.setState({ conflict: error instanceof Error && error.message === "CANVAS_PROJECT_CONFLICT" });
             setCanvasSaveStatus("failed");
             for (const check of commitListeners) check(true);
         }
     } finally {
         if (pendingWrite && !saveTimer && useCanvasSaveStatus.getState().status !== "failed") void flushCanvasSave();
     }
+}
+
+// Explicit fork only: keep the other window's version and never replay local deletions.
+export function saveConflictCopies() {
+    return queueCanvasWrite(async () => {
+        const draft = pendingWrite;
+        if (!draft || !useCanvasSaveStatus.getState().conflict) throw new Error("没有待处理的保存冲突。");
+        const old = new Map(persistedProjects.map(p => [p.id, p]));
+        const current = await primaryLocalForageStorage.getItem(CANVAS_STORE_KEY);
+        const disk = current && await readProjectIndex(CANVAS_STORE_KEY, current);
+        if (!disk) throw new Error("无法读取最新画布目录，请先备份当前画布。");
+        const copies = draft.value.state.projects.filter(p => !p.summary && old.get(p.id) !== p).map(p =>
+            importedProject({ ...p, title: p.title + "（冲突副本）" }));
+        const projects = [...copies, ...disk.projects];
+        const next = await commitProjectDirectory(CANVAS_STORE_KEY, current, disk.projects, projects);
+        if (draft !== pendingWrite) throw new Error("副本已保存，但本窗口又有改动。请暂停编辑后再保存一次。");
+        pendingWrite = null;
+        loadedDirectory = next;
+        persistedProjects = projects;
+        queuedPersistState = { projects };
+        useCanvasStore.setState({ projects });
+        useCanvasSaveStatus.setState({ unavailable: disk.unavailable });
+        setCanvasSaveStatus("saved");
+    });
 }
 
 function importedProject(source: Partial<CanvasProject>): CanvasProject {

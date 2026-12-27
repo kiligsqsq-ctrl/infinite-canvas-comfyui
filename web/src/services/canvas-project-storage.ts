@@ -29,6 +29,7 @@ export async function canvasTransaction(stores: string[], run: (tx: IDBTransacti
 }
 
 export type ProjectSummary = Pick<CanvasProject, "id" | "title" | "pinned" | "createdAt" | "updatedAt"> & {
+    commitId?: string;
     nodeCount: number;
     edgeCount: number;
     cover?: { type: "image" | "video"; storageKey: string };
@@ -98,6 +99,31 @@ export async function readProjectDirectory(name: string, raw: string) {
 const importStores = new Map<string, LocalForage>();
 const fileStore = (key: string) => key.startsWith("image:") ? "image_files" : "media_files";
 
+type Directory = { layout: "projects-v1"; revision: string; ids: string[]; catalog?: ProjectSummary[] };
+
+// Called inside the same read/write transaction as the body writes. Only the IDs this
+// editor changed are compare-and-swapped; every foreign row is carried through verbatim.
+function mergeDirectory(base: Directory | null, disk: Directory, local: Directory, changed: Set<string>) {
+    if (disk?.layout !== "projects-v1" || (base && base.layout !== "projects-v1") ||
+        !Array.isArray(disk.ids) || new Set(disk.ids).size !== disk.ids.length) throw new Error("CANVAS_STORAGE_CHANGED");
+    const rows = new Map(disk.catalog?.map(row => [row.id, row]));
+    const old = new Map(base?.catalog?.map(row => [row.id, row]));
+    const next = new Map(local.catalog?.map(row => [row.id, row]));
+    const existing = new Set(disk.ids);
+    const original = new Set(base?.ids);
+    for (const id of changed) {
+        if (existing.has(id) !== original.has(id) ||
+            (original.has(id) && (!rows.has(id) || !old.has(id) || JSON.stringify(old.get(id)) !== JSON.stringify(rows.get(id))))) {
+            throw new Error("CANVAS_PROJECT_CONFLICT");
+        }
+        if (next.has(id)) rows.set(id, next.get(id)!);
+        else rows.delete(id);
+    }
+    const added = local.ids.filter(id => changed.has(id) && !existing.has(id));
+    const ids = [...added, ...disk.ids.filter(id => !changed.has(id) || next.has(id))];
+    return JSON.stringify({ ...disk, revision: local.revision, ids, catalog: ids.flatMap(id => rows.get(id) ?? []) });
+}
+
 export async function commitProjectDirectory(name: string, expected: string | null, previous: CanvasProject[], projects: CanvasProject[], archive?: string, media?: ReadonlyMap<string, Blob>) {
     const ids = projects.map((p) => p.id);
     const remaining = new Set(ids);
@@ -111,7 +137,15 @@ export async function commitProjectDirectory(name: string, expected: string | nu
     for (const project of projects) {
         if (project.summary && (migrating || old.get(project.id) !== project)) throw new Error("PROJECT_NOT_LOADED");
     }
-    const directory = JSON.stringify({ layout: "projects-v1", revision: nanoid(), ids: [...ids, ...unavailable], catalog: projects.map(summarize) });
+    const changed = new Set(previous.filter(p => !remaining.has(p.id)).map(p => p.id));
+    const priorRows = new Map<string, ProjectSummary>(prior?.catalog?.map((row: ProjectSummary) => [row.id, row]));
+    const catalog = projects.map(project => {
+        if (!migrating && old.get(project.id) === project) return priorRows.get(project.id) ?? summarize(project);
+        changed.add(project.id);
+        return { ...summarize(project), commitId: nanoid() };
+    });
+    const local: Directory = { layout: "projects-v1", revision: nanoid(), ids: [...ids, ...unavailable], catalog };
+    const directory = JSON.stringify(local);
     const stores = media ? [...new Set(Array.from(media.keys(), fileStore))] : [];
     // On a fresh installation the file stores may not exist yet.
     for (const storeName of stores) {
@@ -123,8 +157,9 @@ export async function commitProjectDirectory(name: string, expected: string | nu
         const store = tx.objectStore("app_state");
         const check = store.get(name);
         check.onsuccess = () => {
-            if ((check.result ?? null) !== expected) return tx.abort();
             try {
+                const raw = check.result ?? null;
+                const merged = raw === expected ? directory : mergeDirectory(prior, raw && JSON.parse(raw), local, changed);
                 // add, not put: a key collision must roll back the entire import.
                 media?.forEach((blob, key) => tx.objectStore(fileStore(key)).add(blob, key));
                 const backup = archive ?? (migrating ? expected : null);
@@ -133,9 +168,11 @@ export async function commitProjectDirectory(name: string, expected: string | nu
                     if (!project.summary && (migrating || old.get(project.id) !== project)) store.put(project, name + ":project:" + project.id);
                 }
                 for (const id of old.keys()) if (!remaining.has(id)) store.delete(name + ":project:" + id);
-                store.put(directory, name);
+                store.put(merged, name);
             } catch (error) { fail(error); }
         };
     });
+    // Keep this window's baseline until it actually reloads the foreign bodies.
+    // Returning merged here would make a later edit of a stale body appear current.
     return directory;
 }

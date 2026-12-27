@@ -6,7 +6,7 @@ import { runComfyWorkflow } from "./comfy-workflow";
 import { nanoid } from "nanoid";
 import { dataUrlToFile } from "@/lib/image-utils";
 import { buildImageReferencePromptText } from "@/lib/image-reference-prompt";
-import { getImageBlob, imageToDataUrl } from "@/services/image-storage";
+import { imageToDataUrl } from "@/services/image-storage";
 import type { ReferenceImage } from "@/types/image";
 import { bearerAuthHeaders } from "./auth-headers";
 
@@ -95,7 +95,7 @@ type GeminiPayload = {
     promptFeedback?: { blockReason?: string };
 };
 type GeminiStreamState = { buffer: string; text: string; toolCalls: ResponseToolCall[]; error?: string };
-type RequestOptions = { signal?: AbortSignal; workflowUpdatedAt?: string; onCancelUnconfirmed?: (promptId: string) => void };
+type RequestOptions = { workflowReview?: import("@/lib/canvas/comfy-submission-review").WorkflowReview; signal?: AbortSignal; workflowUpdatedAt?: string; onCancelUnconfirmed?: (promptId: string) => void };
 
 const QUALITY_BASE: Record<string, number> = {
     low: 1024,
@@ -734,6 +734,7 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
                 capability: "image",
                 workflowId,
                 workflowUpdatedAt: options?.workflowUpdatedAt,
+                workflowReview: options?.workflowReview,
                 onCancelUnconfirmed: options?.onCancelUnconfirmed,
                 config: requestConfig,
                 ...comfyImageSettings(requestConfig, prompt, n),
@@ -790,27 +791,16 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     if (workflowId) {
         if (mask) throw new Error("当前 ComfyUI 工作流未映射蒙版，已阻止无蒙版提交。请改用支持蒙版的图像编辑接口。");
         const settings = comfyImageSettings(requestConfig, requestPrompt, n);
-        const refs = await Promise.all(
-            references.map(async (image) => {
-                // Upload the stored original image as a Blob; large data: URLs break fetch in the desktop runtime.
-                if (image.storageKey) {
-                    const stored = await getImageBlob(image.storageKey);
-                    if (stored) return stored;
-                    throw new Error("参考图片已丢失，请重新选择原图。");
-                }
-                const url = image.dataUrl || image.url || (await imageToDataUrl(image));
-                return (await fetch(url)).blob();
-            }),
-        );
         try {
             const result = await runComfyWorkflow({
                 capability: "image",
                 workflowId,
                 workflowUpdatedAt: options?.workflowUpdatedAt,
+                workflowReview: options?.workflowReview,
                 onCancelUnconfirmed: options?.onCancelUnconfirmed,
                 config: requestConfig,
                 ...settings,
-                images: refs,
+                images: references.map(image => ({ ...image, name: "", url: image.dataUrl || image.url || "" })),
                 signal: options?.signal,
             });
             return [{ id: nanoid(), dataUrl: "", blob: result }];

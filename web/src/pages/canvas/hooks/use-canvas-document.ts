@@ -46,6 +46,10 @@ export function useCanvasDocument(projectId: string, isNodeDragging: boolean) {
     const entry = useMemo(() => ({ nodes, connections, chatSessions, activeChatId, backgroundMode, showImageInfo }),
         [nodes, connections, chatSessions, activeChatId, backgroundMode, showImageInfo]);
     const history = useState(() => createEditHistory(entry))[0];
+    // Rehydrating blobs and resetting local UI state is not a user edit. An idle viewer
+    // must not advance the disk revision, including when a second window opens a project.
+    const savedEntry = useRef(entry);
+    const savedViewport = useRef(viewport);
     useLayoutEffect(() => retainMedia(() => [entry, history.snapshots()]), [entry, history]);
     const historyCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const viewportSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -63,8 +67,10 @@ export function useCanvasDocument(projectId: string, isNodeDragging: boolean) {
             const project = await loadCanvasProject(projectId);
             if (!active) return;
             const activeIds = new Set(useGenerationTaskStore.getState().tasks.filter((task) => task.projectId === projectId && (task.status === "queued" || task.status === "running")).flatMap((task) => [task.originNodeId, task.runningNodeId, task.resultNodeId]));
-            const restoredNodes = await hydrateCanvasImages(resetInterruptedGeneration(project.nodes).map((node, index) => activeIds.has(node.id) ? project.nodes[index] : node));
-            const restoredSessions = await hydrateAssistantImages(project.chatSessions || []);
+            let migrated = false;
+            const onMigrated = () => { migrated = true; };
+            const restoredNodes = await hydrateCanvasImages(resetInterruptedGeneration(project.nodes).map((node, index) => activeIds.has(node.id) ? project.nodes[index] : node), onMigrated);
+            const restoredSessions = await hydrateAssistantImages(project.chatSessions || [], onMigrated);
             if (!active) return;
             const latest = openProject(projectId);
             const initialById = new Map(project.nodes.map((node, index) => [node.id, { node, restored: restoredNodes[index] }]));
@@ -79,14 +85,18 @@ export function useCanvasDocument(projectId: string, isNodeDragging: boolean) {
             setBackgroundMode(project.backgroundMode);
             setShowImageInfo(project.showImageInfo || false);
             setViewport(project.viewport);
-            history.reset({
+            savedViewport.current = project.viewport;
+            savedEntry.current = {
                 nodes: reconciledNodes,
                 connections: (latest ?? project).connections,
                 chatSessions: restoredSessions,
                 activeChatId: project.activeChatId || null,
                 backgroundMode: project.backgroundMode,
                 showImageInfo: project.showImageInfo || false,
-            });
+            };
+            history.reset(savedEntry.current);
+            // Only a legacy inline image promoted to a new storage key needs a write on open.
+            if (migrated) updateProject(projectId, savedEntry.current);
             setHistoryState({ canUndo: false, canRedo: false });
             setProjectLoaded(true);
         };
@@ -96,11 +106,14 @@ export function useCanvasDocument(projectId: string, isNodeDragging: boolean) {
             navigate("/canvas", { replace: true });
         });
         return () => { active = false; };
-    }, [hydrated, history, navigate, openProject, projectId]);
+    }, [hydrated, history, navigate, openProject, projectId, updateProject]);
 
     useEffect(() => {
         if (!projectLoaded || isNodeDragging) return;
-        updateProject(projectId, entry);
+        if ((Object.keys(entry) as (keyof typeof entry)[]).some(key => savedEntry.current[key] !== entry[key])) {
+            savedEntry.current = entry;
+            updateProject(projectId, entry);
+        }
         if (history.same(entry)) return;
         setHistoryState({ canUndo: true, canRedo: false });
         historyCommitTimerRef.current = setTimeout(() => {
@@ -116,7 +129,11 @@ export function useCanvasDocument(projectId: string, isNodeDragging: boolean) {
     useEffect(() => {
         if (!projectLoaded) return;
         if (viewportSaveTimerRef.current) clearTimeout(viewportSaveTimerRef.current);
+        viewportSaveTimerRef.current = null;
+        const previous = savedViewport.current;
+        if (previous.x === viewport.x && previous.y === viewport.y && previous.k === viewport.k) return;
         viewportSaveTimerRef.current = setTimeout(() => {
+            savedViewport.current = viewportRef.current;
             updateProject(projectId, { viewport: viewportRef.current });
             viewportSaveTimerRef.current = null;
         }, 500);
@@ -125,8 +142,10 @@ export function useCanvasDocument(projectId: string, isNodeDragging: boolean) {
         if (!viewportSaveTimerRef.current) return;
         clearTimeout(viewportSaveTimerRef.current);
         viewportSaveTimerRef.current = null;
-        updateProject(projectId, { viewport: viewportRef.current });
-    }, [projectId, updateProject]);
+        // A conflict fork may have switched the store back to the library already.
+        const project = openProject(projectId);
+        if (project && !project.summary) updateProject(projectId, { viewport: viewportRef.current });
+    }, [openProject, projectId, updateProject]);
 
     // The store guards pending disk writes; this covers a viewport change still waiting to be queued.
     useEffect(() => {

@@ -1,7 +1,7 @@
 import { saveAs } from "file-saver";
 import { nanoid } from "nanoid";
 import i18n from "@/i18n";
-import { defaultConfig, modelOptionsFromChannels, useConfigStore, type AiConfig } from "@/stores/use-config-store";
+import { decodeChannelModel, defaultConfig, encodeChannelModel, modelOptionsFromChannels, preserveWorkflowNames, useConfigStore, type AiConfig } from "@/stores/use-config-store";
 import type { ComfyWorkflowPreset } from "@/types/comfy-workflow";
 import { getComfyWorkflowPreset, insertWorkflowPresets, prepareWorkflowPreset } from "./comfy-workflow-storage";
 
@@ -37,6 +37,9 @@ function checkedConfig(value: AiConfig): AiConfig {
         )
             invalid();
         ids.add(channel.id);
+        const aliases = channel.legacyWorkflows;
+        if (aliases !== undefined && (!Array.isArray(aliases) || aliases.some(pair =>
+            !Array.isArray(pair) || pair.length !== 2 || pair.some(s => typeof s !== "string" || !s.trim())))) invalid();
         const names = new Set<string>();
         for (const model of channel.models) {
             if (
@@ -74,10 +77,14 @@ export async function exportAppConfig() {
 
 // Zustand publishes state before localStorage can report a failed write.
 // Roll back the active selection so the UI cannot submit an unsaved channel.
-export function saveAppConfig(config: AiConfig) {
+export function saveAppConfig(config: AiConfig, restored?: Map<string, string>) {
     const previous = useConfigStore.getState().config;
     try {
-        useConfigStore.setState({ config });
+        const channels = preserveWorkflowNames(previous.channels, config.channels);
+        if (restored) for (const channel of channels) {
+            if (channel.legacyWorkflows) channel.legacyWorkflows = channel.legacyWorkflows.map(([name, id]) => [name, restored.get(id) ?? id]);
+        }
+        useConfigStore.setState({ config: { ...config, channels } });
     } catch (error) {
         try {
             useConfigStore.setState({ config: previous });
@@ -123,8 +130,15 @@ export async function importAppConfig(file: File) {
             restored.set(source.id, preset.id);
         }
         for (const model of models) if (model.workflowId) model.workflowId = restored.get(model.workflowId);
+        for (const key of ["model", "imageModel", "videoModel", "audioModel", "textModel"] as const) {
+            const option = decodeChannelModel(config[key] || "");
+            if (option?.workflowId && restored.has(option.workflowId)) {
+                config[key] = encodeChannelModel(option.channelId, option.model, restored.get(option.workflowId));
+            }
+        }
+        config.models = modelOptionsFromChannels(config.channels);
     }
     await insertWorkflowPresets(pending);
-    saveAppConfig(config);
+    saveAppConfig(config, restored);
     return { legacyWorkflows: data.version === 1 && required.size > 0 };
 }

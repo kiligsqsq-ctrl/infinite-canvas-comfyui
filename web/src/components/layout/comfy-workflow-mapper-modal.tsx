@@ -1,10 +1,10 @@
 ﻿import { Alert, App, Button, Collapse, Empty, Input, Modal, Select, Spin } from "antd";
-import { Checkbox } from "antd";
+import { Checkbox, InputNumber } from "antd";
 import { FileUp, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { diagnoseWorkflow, guessMapping, guessWorkflowCapability, isMiniMaxH3Workflow } from "@/lib/canvas/comfy-workflow-mapping";
+import { scalarDestinations, acceptsWorkflowField, diagnoseWorkflow, mediaInputs, guessMapping, guessWorkflowCapability, isMiniMaxH3Workflow } from "@/lib/canvas/comfy-workflow-mapping";
 import { videoSizePolicy } from "@/lib/canvas/comfy-workflow-bindings";
 import { checkComfyWorkflowCompatibility, type ComfyWorkflowCompatibility } from "@/services/api/comfy-workflow";
 import { getComfyWorkflowPreset, parseComfyWorkflow, prepareWorkflowPreset } from "@/services/comfy-workflow-storage";
@@ -86,7 +86,21 @@ export function ComfyWorkflowMapperModal({
 
     const report = useMemo(() => workflow ? diagnoseWorkflow(workflow, mapping, detectedCapability) : null, [workflow, mapping, detectedCapability]);
     const activeGraph = report?.active ?? null;
-    const bindingOptions = useMemo(() => buildBindingOptions(activeGraph), [activeGraph]);
+    const bindingOptions = useMemo(() => {
+        const all = buildBindingOptions(activeGraph);
+        const destinations = scalarDestinations(activeGraph ?? {});
+        return (field: Parameters<typeof acceptsWorkflowField>[0] | WorkflowCapability) => {
+            if (!activeGraph) return [];
+            if (field === "image" || field === "video" || field === "audio") {
+                const exact = new Set(mediaInputs(activeGraph, field).map(({ loader }) => encodeBinding(loader)));
+                return all.filter(option => exact.has(option.value));
+            }
+            return all.filter(option => {
+                const { nodeId, inputName } = decodeBinding(option.value);
+                return acceptsWorkflowField(field, inputName, activeGraph[nodeId].inputs[inputName], destinations.get(nodeId));
+            });
+        };
+    }, [activeGraph]);
     const nodeOptions = useMemo(() => buildNodeOptions(workflow), [workflow]);
     const managedReferenceSlots = report?.managed;
     const chooseOutput = (outputNodeId: string) => {
@@ -125,13 +139,13 @@ export function ComfyWorkflowMapperModal({
     const hasDirectSize = Boolean(mapping.width && mapping.height);
     const policy = videoCapability ? videoSizePolicy(mapping) : undefined;
     const missingRequiredFields = [
+        videoCapability && !mapping.duration && !mapping.fixedDuration && t("config.workflowMapper.duration"),
         !mapping.prompt && t("config.workflowMapper.prompt"),
         !mapping.outputNodeId && t("config.workflowMapper.outputNode"),
         policy?.ratio === "未映射" && t("config.workflowMapper.ratio"),
         policy?.resolution === "未映射" && t("config.workflowMapper.resolution"),
     ].filter(Boolean) as string[];
     const missingFields = [...missingRequiredFields];
-    if (videoCapability && !mapping.duration && !mapping.fixedDuration) missingFields.push(t("config.workflowMapper.duration"));
     if (detectedCapability === "image" && !mapping.resolution && !hasDirectSize) missingFields.push(t("config.workflowMapper.resolution"));
     // Extra analysis (negative prompt / sampler / model loaders) shown for reference only, not part of the mapping.
     const extraAnalysis = activeGraph
@@ -239,6 +253,10 @@ export function ComfyWorkflowMapperModal({
             setAdvancedOpen(true);
             return message.error(report.errors[0]);
         }
+        if (report?.level === "review") {
+            setAdvancedOpen(true);
+            return message.warning("请先核对并确认参考顺序或采样设置。");
+        }
         if (missingRequiredFields.length) {
             setAdvancedOpen(true);
             return message.error(t("config.workflowMapper.missingRequired", { fields: missingRequiredFields.join(t("config.workflowMapper.separator")) }));
@@ -310,8 +328,8 @@ export function ComfyWorkflowMapperModal({
                     {workflow ? (
                         <Alert
                             showIcon
-                            type={report?.errors.length ? "error" : missingFields.length || report?.corrected ? "warning" : "success"}
-                            message={t(report?.errors.length ? "config.workflowMapper.invalid" : miniMaxH3 ? "config.workflowMapper.miniMaxDetected" : "config.workflowMapper.mappingDetected")}
+                            type={report?.errors.length ? "error" : missingFields.length || report?.corrected || report?.level === "review" ? "warning" : "success"}
+                            message={report?.errors.length ? "映射冲突 · 禁止提交" : report?.level === "review" || missingFields.length ? "需要人工确认" : report?.reviewKey ? "已人工确认映射" : miniMaxH3 ? "MiniMax H3 · 映射校验通过" : "映射校验通过"}
                             description={
                                 <div className="space-y-1">
                                     <div>{t("config.workflowMapper.detectedCapability", { capability: t(`config.channelEditor.capabilities.${detectedCapability}`) })}</div>
@@ -330,6 +348,13 @@ export function ComfyWorkflowMapperModal({
                                     {report ? (
                                         <div className="space-y-1 pt-1 text-xs">
                                             <div>{t("config.workflowMapper.activeBranch", { count: Object.keys(report.active).length, ignored: report.ignored })}</div>
+                                            {report.reasons.map(reason => <div key={reason}>{reason}</div>)}
+                                            {report.reviewKey && !report.errors.length && (
+                                                <Checkbox checked={mapping.reviewKey === report.reviewKey} onChange={event => {
+                                                    const checked = event.target.checked;
+                                                    setMapping(current => ({ ...current, reviewKey: checked ? report.reviewKey : undefined }));
+                                                }}>我已核对上述连线和参数，按此设置使用</Checkbox>
+                                            )}
                                             {report.corrected ? <div>{t("config.workflowMapper.audioCorrected")}</div> : null}
                                             {report.errors.map(error => <div className="break-words font-semibold" key={error}>{error}</div>)}
                                             {report.errors.length ? <button type="button" className="underline underline-offset-2" onClick={() => setAdvancedOpen(true)}>{t("config.workflowMapper.reviewMapping")}</button> : null}
@@ -387,25 +412,31 @@ export function ComfyWorkflowMapperModal({
                                         children: (
                                             <div className="space-y-4">
                                                 <div className="grid gap-4 md:grid-cols-2">
-                                                    <BindingField label={t("config.workflowMapper.prompt")} value={mapping.prompt} options={bindingOptions} required onChange={(prompt) => setMapping((current) => ({ ...current, prompt }))} />
-                                                    <BindingField label={t("config.workflowMapper.duration")} value={mapping.duration} options={bindingOptions} onChange={(duration) => setMapping((current) => ({ ...current, duration, fixedDuration: false }))} />
+                                                    <BindingField label={t("config.workflowMapper.prompt")} value={mapping.prompt} options={bindingOptions("prompt")} required onChange={(prompt) => setMapping((current) => ({ ...current, prompt }))} />
+                                                    <BindingField label={t("config.workflowMapper.duration")} value={mapping.duration} options={bindingOptions("duration")} onChange={(duration) => setMapping((current) => ({ ...current, duration, fixedDuration: false }))} />
                                                     {videoCapability && !mapping.duration && <Checkbox checked={Boolean(mapping.fixedDuration)} onChange={event => setMapping(current => ({ ...current, fixedDuration: event.target.checked }))}>使用工作流固定时长（不应用画布秒数）</Checkbox>}
-                                                    {videoCapability && <BindingField label="帧率（仅秒数转帧数时读取）" value={mapping.fps} options={bindingOptions} onChange={(fps) => setMapping(current => ({ ...current, fps }))} />}
-                                                    <BindingField label={t("config.workflowMapper.ratio")} value={mapping.ratio} options={bindingOptions} onChange={(ratio) => setMapping((current) => ({ ...current, ratio, fixedRatio: false }))} />
+                                                    {videoCapability && <BindingField label="帧率（仅秒数转帧数时读取）" value={mapping.fps} options={bindingOptions("fps")} onChange={(fps) => setMapping(current => ({ ...current, fps }))} />}
+                                                    <BindingField label={t("config.workflowMapper.ratio")} value={mapping.ratio} options={bindingOptions("ratio")} onChange={(ratio) => setMapping((current) => ({ ...current, ratio, fixedRatio: false }))} />
                                                     {policy?.ratio && <Checkbox checked={Boolean(mapping.fixedRatio)} onChange={event => setMapping(current => ({ ...current, fixedRatio: event.target.checked }))}>使用工作流固定比例（不应用画布比例）</Checkbox>}
-                                                    <BindingField label={t("config.workflowMapper.resolution")} value={mapping.resolution} options={bindingOptions} onChange={(resolution) => setMapping((current) => ({ ...current, resolution, fixedResolution: false }))} />
+                                                    <BindingField label={t("config.workflowMapper.resolution")} value={mapping.resolution} options={bindingOptions("resolution")} onChange={(resolution) => setMapping((current) => ({ ...current, resolution, fixedResolution: false }))} />
                                                     {policy?.resolution && <Checkbox checked={Boolean(mapping.fixedResolution)} onChange={event => setMapping(current => ({ ...current, fixedResolution: event.target.checked }))}>使用工作流固定分辨率（不应用画布 MP）</Checkbox>}
-                                                    <BindingField label={t("config.workflowMapper.width")} value={mapping.width} options={bindingOptions} onChange={(width) => setMapping((current) => ({ ...current, width }))} />
-                                                    <BindingField label={t("config.workflowMapper.height")} value={mapping.height} options={bindingOptions} onChange={(height) => setMapping((current) => ({ ...current, height }))} />
-                                                    <BindingField label={t("config.workflowMapper.seed")} value={mapping.seed} options={bindingOptions} onChange={(seed) => setMapping((current) => ({ ...current, seed }))} />
+                                                    <BindingField label={t("config.workflowMapper.width")} value={mapping.width} options={bindingOptions("width")} onChange={(width) => setMapping((current) => ({ ...current, width }))} />
+                                                    <BindingField label={t("config.workflowMapper.height")} value={mapping.height} options={bindingOptions("height")} onChange={(height) => setMapping((current) => ({ ...current, height }))} />
+                                                    <BindingField label={t("config.workflowMapper.seed")} value={mapping.seed} options={bindingOptions("seed")} onChange={(seed) => setMapping((current) => ({ ...current, seed }))} />
                                                 </div>
-                                                {managedReferenceSlots ? (
+                                            {videoCapability && <label className="block text-sm">
+                                                <span className="mr-3">参考素材总数上限</span>
+                                                <InputNumber min={1} precision={0} placeholder="不限" value={mapping.maxTotalReferences ?? null}
+                                                    onChange={value => setMapping(current => ({ ...current, maxTotalReferences: value ?? undefined }))} />
+                                                <span className="ml-3 text-xs opacity-70">图片 + 视频 + 独立音频。留空时不额外限制，视频音轨不重复计算。</span>
+                                            </label>}
+                                            {managedReferenceSlots ? (
                                                     <p>{t("config.workflowMapper.h3ManagedReferenceSlots")}</p>
                                                 ) : (
                                                     <div className="grid gap-4 md:grid-cols-3">
-                                                        <SlotEditor title={t("config.workflowMapper.imageSlots")} values={mapping.imageSlots} options={bindingOptions} onChange={(imageSlots) => setMapping((current) => ({ ...current, imageSlots }))} />
-                                                        <SlotEditor title={t("config.workflowMapper.videoSlots")} values={mapping.videoSlots} options={bindingOptions} onChange={(videoSlots) => setMapping((current) => ({ ...current, videoSlots }))} />
-                                                        <SlotEditor title={t("config.workflowMapper.audioSlots")} values={mapping.audioSlots} options={bindingOptions} onChange={(audioSlots) => setMapping((current) => ({ ...current, audioSlots }))} />
+                                                        <SlotEditor title={t("config.workflowMapper.imageSlots")} values={mapping.imageSlots} options={bindingOptions("image")} onChange={(imageSlots) => setMapping((current) => ({ ...current, imageSlots }))} />
+                                                        <SlotEditor title={t("config.workflowMapper.videoSlots")} values={mapping.videoSlots} options={bindingOptions("video")} onChange={(videoSlots) => setMapping((current) => ({ ...current, videoSlots }))} />
+                                                        <SlotEditor title={t("config.workflowMapper.audioSlots")} values={mapping.audioSlots} options={bindingOptions("audio")} onChange={(audioSlots) => setMapping((current) => ({ ...current, audioSlots }))} />
                                                     </div>
                                                 )}
                                                 <label className="block">

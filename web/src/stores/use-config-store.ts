@@ -24,6 +24,8 @@ export type ModelChannel = {
     apiFormat: ApiCallFormat;
     serviceType?: ModelServiceType;
     models: ChannelModel[];
+    // Name-only nodes saved by earlier versions must never follow a reused name.
+    legacyWorkflows?: [string, string][];
 };
 
 export type AiConfig = {
@@ -137,11 +139,27 @@ export function guessCapability(name: string): ModelCapability {
 function findChannelModel(config: AiConfig, value: string): { channel: ModelChannel; model: ChannelModel } | null {
     const decoded = decodeChannelModel(value);
     const name = decoded?.model || value;
-    const candidates = config.channels.filter((item) => decoded ? item.id === decoded.channelId : item.models.some((model) => model.name === name));
+    const candidates = config.channels.filter((item) => decoded ? item.id === decoded.channelId :
+        item.models.some((model) => model.name === name) || item.legacyWorkflows?.some(([old]) => old === name));
     if (candidates.length !== 1) return null;
     const channel = candidates[0];
-    const model = channel?.models.find((item) => item.name === name);
-    return channel && model ? { channel, model } : null;
+    const workflowId = decoded?.workflowId ?? channel.legacyWorkflows?.find(([old]) => old === name)?.[1];
+    const models = channel.models.filter(item => workflowId !== undefined ? item.workflowId === workflowId : item.name === name);
+    return models.length === 1 ? { channel, model: models[0] } : null;
+}
+
+// Keep aliases only when the old name changes owners. Missing IDs deliberately stay unresolved.
+export function preserveWorkflowNames(previous: ModelChannel[], channels: ModelChannel[]) {
+    return channels.map(channel => {
+        const old = previous.find(c => c.id === channel.id);
+        const aliases = new Map([...channel.legacyWorkflows ?? [], ...old?.legacyWorkflows ?? []]);
+        for (const { name, workflowId } of old?.models ?? []) {
+            if (workflowId && !aliases.has(name) && !channel.models.some(m => m.name === name && m.workflowId === workflowId)) {
+                aliases.set(name, workflowId);
+            }
+        }
+        return aliases.size ? { ...channel, legacyWorkflows: [...aliases] } : channel;
+    });
 }
 
 export function modelCapabilityOf(config: AiConfig, value: string): ModelCapability | undefined {
@@ -164,7 +182,7 @@ export function resolveModelForCapability(config: AiConfig, currentModel: string
 
 export function selectableModelsByCapability(config: AiConfig, capability?: ModelCapability) {
     if (!capability) return config.models;
-    return config.channels.flatMap((channel) => channel.models.filter((model) => model.capability === capability).map((model) => encodeChannelModel(channel.id, model.name)));
+    return config.channels.flatMap((channel) => channel.models.filter((model) => model.capability === capability).map((model) => encodeChannelModel(channel.id, model.name, model.workflowId)));
 }
 
 export function resolveModelWorkflowId(config: AiConfig, value: string) {
@@ -266,11 +284,12 @@ export function createModelChannel(channel?: Partial<ModelChannel>): ModelChanne
         apiFormat,
         serviceType: normalizeServiceType(channel?.serviceType),
         models: normalizeChannelModels(channel?.models),
+        legacyWorkflows: channel?.legacyWorkflows,
     };
 }
 
-export function encodeChannelModel(channelId: string, model: string) {
-    return `${channelId}${CHANNEL_MODEL_SEPARATOR}${model.trim()}`;
+export function encodeChannelModel(channelId: string, model: string, workflowId?: string) {
+    return `${channelId}${CHANNEL_MODEL_SEPARATOR}${workflowId ? "@workflow/" + workflowId : model.trim()}`;
 }
 
 export function isChannelModelValue(value: string) {
@@ -280,7 +299,8 @@ export function isChannelModelValue(value: string) {
 export function decodeChannelModel(value: string) {
     const index = value.indexOf(CHANNEL_MODEL_SEPARATOR);
     if (index < 0) return null;
-    return { channelId: value.slice(0, index), model: value.slice(index + CHANNEL_MODEL_SEPARATOR.length) };
+    const model = value.slice(index + CHANNEL_MODEL_SEPARATOR.length);
+    return { channelId: value.slice(0, index), model, workflowId: model.startsWith("@workflow/") ? model.slice(10) : undefined };
 }
 
 export function modelOptionName(value: string) {
@@ -288,27 +308,24 @@ export function modelOptionName(value: string) {
 }
 
 export function modelOptionLabel(config: AiConfig, value: string, capability?: ModelCapability) {
-    if (value && (!findChannelModel(config, value) || !modelMatchesCapability(config, value, capability))) return modelOptionName(value) + "（请重新选择渠道）";
     const decoded = decodeChannelModel(value);
-    if (!decoded) return value;
-    const channel = config.channels.find((item) => item.id === decoded.channelId);
-    return channel ? `${decoded.model}（${channel.name}）` : decoded.model;
+    const match = findChannelModel(config, value);
+    if (!match || (capability && match.model.capability !== capability)) {
+        if (decoded?.workflowId) return "原工作流已失效（请重新选择工作流）";
+        return value ? modelOptionName(value) + "（请重新选择渠道）" : "";
+    }
+    return decoded ? `${match.model.name}（${match.channel.name}）` : match.model.name;
 }
 
 export function modelOptionsFromChannels(channels: ModelChannel[]) {
-    return uniqueModelOptions(channels.flatMap((channel) => channel.models.map((model) => encodeChannelModel(channel.id, model.name))));
+    return uniqueModelOptions(channels.flatMap((channel) => channel.models.map((model) => encodeChannelModel(channel.id, model.name, model.workflowId))));
 }
 
 export function normalizeModelOptionValue(value: string | undefined, channels: ModelChannel[]) {
     const model = (value || "").trim();
     if (!model) return "";
-    const decoded = decodeChannelModel(model);
-    if (decoded) {
-        const channel = channels.find((item) => item.id === decoded.channelId);
-        return channel && channel.models.some((item) => item.name === decoded.model) ? model : "";
-    }
-    const matches = channels.filter((item) => item.models.some((entry) => entry.name === model));
-    return matches.length === 1 ? encodeChannelModel(matches[0].id, model) : model;
+    const match = findChannelModel({ ...defaultConfig, channels }, model);
+    return match ? encodeChannelModel(match.channel.id, match.model.name, match.model.workflowId) : isChannelModelValue(model) ? "" : model;
 }
 
 export function resolveModelChannel(config: AiConfig, value: string): ModelChannel {
@@ -324,7 +341,7 @@ export function resolveModelRequestConfig(config: AiConfig, value: string, capab
     const channel = match?.channel ?? { baseUrl: "", apiKey: "", apiFormat: "openai" as const, serviceType: "api" as const };
     return {
         ...config,
-        model: modelOptionName(value || config.model),
+        model: match?.model.name ?? modelOptionName(value || config.model),
         baseUrl: channel.baseUrl,
         apiKey: channel.apiKey,
         apiFormat: channel.apiFormat,

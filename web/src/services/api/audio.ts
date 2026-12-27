@@ -7,7 +7,7 @@ import { buildApiUrl, channelRequiresApiKey, resolveModelRequestConfig, resolveM
 import { runComfyWorkflow } from "./comfy-workflow";
 import { bearerAuthHeaders } from "./auth-headers";
 
-type RequestOptions = { signal?: AbortSignal; workflowUpdatedAt?: string; onCancelUnconfirmed?: (promptId: string) => void };
+type RequestOptions = { workflowReview?: import("@/lib/canvas/comfy-submission-review").WorkflowReview; signal?: AbortSignal; workflowUpdatedAt?: string; onCancelUnconfirmed?: (promptId: string) => void };
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
 function aiApiUrl(config: AiConfig, path: string) {
@@ -35,6 +35,7 @@ export async function requestAudioGeneration(config: AiConfig, prompt: string, o
                 capability: "audio",
                 workflowId,
                 workflowUpdatedAt: options?.workflowUpdatedAt,
+                workflowReview: options?.workflowReview,
                 onCancelUnconfirmed: options?.onCancelUnconfirmed,
                 config: requestConfig,
                 prompt,

@@ -9,6 +9,7 @@ import { useThemeStore } from "@/stores/use-theme-store";
 import { resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
 import { videoSizePolicy } from "@/lib/canvas/comfy-workflow-bindings";
+import { fixedDurationLabel } from "@/lib/canvas/comfy-workflow-mapping";
 import type { ComfyWorkflowPreset } from "@/types/comfy-workflow";
 
 type CanvasVideoSettingsPopoverProps = {
@@ -64,7 +65,7 @@ export function CanvasVideoSettingsPopover({ config, onConfigChange, buttonClass
             <span ref={buttonRef} className="inline-flex min-w-0">
                 <Button size="small" type="text" className={buttonClassName || "!h-8 !max-w-[170px] !justify-start !rounded-full !px-2.5"} style={{ background: theme.node.fill, color: theme.node.text }} icon={<Settings2 className="size-3.5" />} onClick={() => setOpen((current) => !current)}>
                     <span className="truncate">
-                        {isMiniMaxH3VideoConfig(config) || isComfyUiWorkflowVideoConfig(config) ? `${policy?.resolution ?? videoResolutionLabel(config.vquality, config)} · ` : ""}{policy?.ratio ?? videoSizeLabel(config.size)} · {videoSecondsLabel(config.videoSeconds)}
+                            {isMiniMaxH3VideoConfig(config) || isComfyUiWorkflowVideoConfig(config) ? `${policy?.resolution ?? videoResolutionLabel(config.vquality, config)} · ` : ""}{policy?.ratio ?? videoSizeLabel(config.size)} · {fixedDurationLabel(preset) ?? videoSecondsLabel(config.videoSeconds)}
                     </span>
                 </Button>
             </span>

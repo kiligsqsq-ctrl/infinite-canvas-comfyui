@@ -6,12 +6,13 @@ import { isH3PromptEnhancedWorkflow } from "@/lib/canvas/comfy-h3-references";
 import type { WorkflowReferenceRoute } from "@/lib/canvas/comfy-reference-plan";
 import { compileWorkflowPlan } from "@/lib/canvas/comfy-execution-plan";
 import { videoSizePolicy } from "@/lib/canvas/comfy-workflow-bindings";
-import { validatePictureReferences, validateWorkflowMapping } from "@/lib/canvas/comfy-workflow-mapping";
+import { fixedDurationLabel, validatePictureReferences, validateWorkflowMapping } from "@/lib/canvas/comfy-workflow-mapping";
 import { writesVideoInPlace } from "@/lib/canvas/video-node-result";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import { getComfyWorkflowPreset } from "@/services/comfy-workflow-storage";
+import { probeVideoDuration } from "@/services/file-storage";
 import { buildGenerationConfig, getGenerationCount } from "@/lib/canvas/canvas-generation-helpers";
-import { videoInputWarnings, videoRequestSettings } from "@/services/api/video";
+import { comfyVideoParams, videoInputWarnings, videoRequestSettings } from "@/services/api/video";
 import { comfyImageSettings } from "@/services/api/image";
 import { modelOptionLabel, resolveModelChannel, resolveModelWorkflowId, type AiConfig } from "@/stores/use-config-store";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
@@ -39,6 +40,7 @@ export type CanvasGenerationPreviewData = {
     warnings: string[];
     confirmedReferences?: NodeGenerationContext;
     workflowRevision?: string;
+    workflowReview?: import("@/lib/canvas/comfy-submission-review").WorkflowReview;
 };
 
 export function canvasWorkflowRevision(config: AiConfig, updatedAt: string | undefined, source?: CanvasNodeData) {
@@ -87,8 +89,10 @@ export async function buildCanvasGenerationPreview({
         };
     });
     const referenceImages = combined.map((input) => input.image).filter((image): image is NonNullable<NodeGenerationInput["image"]> => Boolean(image));
-    let finalPrompt = mode === "image" ? buildImageReferencePromptText(context.prompt, referenceImages) : context.prompt;
+    let finalPrompt = mode === "image" ? buildImageReferencePromptText(context.prompt.trim(), referenceImages) : context.prompt.trim();
     let imageSize: string | undefined;
+    let workflowReview: CanvasGenerationPreviewData["workflowReview"];
+    const verified: CanvasGenerationPreviewData["parameters"] = [];
     const channel = resolveModelChannel(config, generationConfig.model);
     const workflow = preset
         ? {
@@ -99,7 +103,8 @@ export async function buildCanvasGenerationPreview({
               audioLimit: preset.mapping.audioSlots.length,
           }
         : undefined;
-    const warnings = mode === "video" ? videoInputWarnings(generationConfig, counts) : [];
+    const fixed = mode === "video" ? fixedDurationLabel(preset) : undefined;
+    const warnings = mode === "video" ? videoInputWarnings(generationConfig, counts, !!fixed) : [];
 
     if (workflowId && !preset) warnings.push(i18n.t("canvas.generationPreview.workflowMissing"));
     if (!finalPrompt.trim() && (mode === "text" || mode === "audio")) warnings.push(i18n.t("canvas.generationPreview.promptMissing"));
@@ -116,10 +121,27 @@ export async function buildCanvasGenerationPreview({
                 finalPrompt = imageSettings.prompt;
                 imageSize = imageSettings.params.size;
             }
-            const params = mode === "video"
-                ? { ratio: generationConfig.size, seconds: Number(generationConfig.videoSeconds), resolution: videoRequestSettings(generationConfig).resolution }
-                : imageSettings?.params ?? {};
-            const { routes } = compileWorkflowPlan(preset, counts, finalPrompt, params);
+            const params = mode === "video" ? comfyVideoParams(generationConfig) : imageSettings?.params ?? {};
+            const plan = compileWorkflowPlan(preset, counts, finalPrompt, params, undefined, context.referenceVideos.map(v => v.durationMs));
+            const { routes, details } = plan;
+            await plan.checkMissingDurations(index => probeVideoDuration(context.referenceVideos[index]));
+            workflowReview = plan.review();
+            const add = (key: string, value?: string) => {
+                if (value) verified.push({ label: i18n.t("canvas.generationPreview." + key), value });
+            };
+            add("promptTarget", details.prompt);
+            add("seedTarget", details.seed);
+            if (mode === "video") {
+                add("submittedDuration", details.duration);
+                add("firstPass", details.resolution);
+                const up = details.upscale;
+                if (up?.scaleBy) add("nextPass", up.scaleBy + " ×");
+                else if (up?.targetMegapixels) add("nextPass", up.targetMegapixels + " MP");
+                else if (up?.targetWidth && up.targetHeight) add("nextPass", up.targetWidth + " × " + up.targetHeight);
+                if (up?.relayScale) add("finalUpscale", up.relayScale + " ×");
+                if (plan.maxTotal) add("total", (counts.image + counts.audio + counts.video) + " / " + plan.maxTotal);
+            }
+            add("submittedOutput", details.output);
             const indexes = { image: 0, video: 0, audio: 0 };
             for (const item of references) {
                 if (item.type === "text") continue;
@@ -136,7 +158,7 @@ export async function buildCanvasGenerationPreview({
     if (imageSize) parameters[1].value = imageSize;
     if (mode === "video" && preset) {
         const policy = videoSizePolicy(preset.mapping, generationConfig.size);
-        if (preset.mapping.fixedDuration && !preset.mapping.duration) parameters[0].value = "使用工作流固定时长";
+        if (fixed) parameters[0].value = "工作流" + fixed;
         if (policy.ratio) parameters[1].value = policy.ratio;
         if (policy.resolution) parameters[2].value = policy.resolution;
     }
@@ -147,7 +169,8 @@ export async function buildCanvasGenerationPreview({
         channelName: channel.name,
         prompt: finalPrompt,
         references,
-        parameters,
+        parameters: [...parameters, ...verified],
+        workflowReview,
         outputDescription: outputDescription(sourceNode, mode),
         workflow,
         warnings,

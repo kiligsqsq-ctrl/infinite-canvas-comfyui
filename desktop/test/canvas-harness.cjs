@@ -32,6 +32,8 @@ const { buildNodeGenerationContext } = loadSource("lib/canvas/canvas-node-genera
 const mk = (id, type, y = 0) => ({ id, title: id, type, position: { x: 0, y }, metadata: { content: id, generationMode: "video" } });
 const edge = (fromNodeId, toNodeId) => ({ fromNodeId, toNodeId });
 const mappingStubs = {
+    "@/lib/canvas/comfy-h3-control-ports": loadSource("lib/canvas/comfy-h3-control-ports.ts"),
+    "@/services/file-storage": { probeVideoDuration: async () => undefined },
     ...stubs,
     "./comfy-queue": loadSource("services/api/comfy-queue.ts"),
     "@/lib/canvas/comfy-workflow-bindings": loadSource("lib/canvas/comfy-workflow-bindings.ts"),
@@ -43,6 +45,8 @@ const mapper = loadSource("lib/canvas/comfy-workflow-mapping.ts", mappingStubs);
 mappingStubs["@/lib/canvas/comfy-workflow-mapping"] = mapper;
 const plan = loadSource("lib/canvas/comfy-reference-plan.ts", mappingStubs);
 mappingStubs["@/lib/canvas/comfy-reference-plan"] = plan;
+mappingStubs["@/lib/canvas/comfy-workflow-upscale"] = loadSource("lib/canvas/comfy-workflow-upscale.ts");
+mappingStubs["@/lib/canvas/comfy-submission-review"] = loadSource("lib/canvas/comfy-submission-review.ts", mappingStubs);
 mappingStubs["@/lib/canvas/comfy-execution-plan"] = loadSource("lib/canvas/comfy-execution-plan.ts", mappingStubs);
 const api = loadSource("services/api/comfy-workflow.ts", { ...mappingStubs, axios: {} });
 module.exports = { loadSource, stubs, canvasTypes, resource, buildNodeGenerationContext, mk, edge, mappingStubs, mapper, plan, api };
